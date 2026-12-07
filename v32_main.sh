@@ -160,8 +160,6 @@ com.vivo.health
 com.vivo.healthservice
 com.vivo.healthwidget
 com.vivo.widget.healthcare
-com.vivo.health.deviceConn
-com.vivo.health.permanent
 cn.com.omronhealthcare.omronplus.vivo
 com.workbuddy2api.panel"
 
