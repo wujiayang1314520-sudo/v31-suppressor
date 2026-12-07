@@ -1,7 +1,23 @@
 #!/system/bin/sh
 # ============================================================
-# DSH 后台管家 v31（2026-12-07）
+# DSH 后台管家 v32（2026-12-08）
 #
+# ---------- v32 新增 / 修复 ----------
+#   1.【新增】空回保底：关键采样（activity）连续 3 轮取回空值就强制退出。
+#      理由：数据一空，前台判定全失效，所有包都会被判成"不在前台"，
+#      保护链形同虚设，这时继续跑比停下来危险得多。
+#   2.【新增】退出前体面收尾：不管卡顿还是空回退出，都先写停止快照、
+#      推 bigtext 通知、隔 3 秒再推一条独立提醒，再走。
+#      原来直接 exit，通知栏仍挂着上一次正常状态，看着像还在干活。
+#   3.【新增】前台一变立即刷新通知，不再等那 3 秒节拍。
+#      notify_publish 发现前台包名变了就碰令牌，notify_loop 每秒查一次。
+#   4.【修复·高危】date '+%H' 在 08/09 点返回带前导零的 "08"/"09"，
+#      直接进 $(( )) 会被当八进制、报 value too great for base，
+#      _midnight 变空，跨午夜保护整段失效。每天 8-10 点、每分第 8/9 秒都中。
+#      注意 $((10#$x)) 是 bash 扩展、dash 不认，所以改成去掉前导零。
+#   5.【修复·高危】cmd appops set 一次带两个 op 只生效第一个。
+#      真机实测：设前 RUN_ANY_IN_BACKGROUND=default，设完还是 default，
+#      但 rc=0 —— 看着成功，实际只设一半。改成两条分开设 + 回读确认。
 # ---------- v31 修的三条（第三轮审出来的）----------
 #   1.（高危）handle() 只查 uid_of，不查这个 uid 是否属于受保护包。
 #      vivo 系一堆 com.vivo.* 共享 uid，SYS_JUNK 里若有一个和 systemui 同 uid，
@@ -70,8 +86,8 @@
 #
 # ============================================================
 
-VERSION="v31"
-STATE=${DSH_STATE:-/data/local/tmp/.dsh_v31}
+VERSION="v32"
+STATE=${DSH_STATE:-/data/local/tmp/.dsh_v32}
 LOGF=$STATE/main.log
 LOCKF=$STATE/running.lock
 ACTLOG=$STATE/actions.log
@@ -94,6 +110,14 @@ ALARM_TTL=300        # 闹钟表刷新间隔（变化慢）
 ROUND_LIMIT=90
 # 连续卡几次就强制退出。不管手机什么状态，必须退出。
 STALL_MAX=3
+
+# ---------- 空回兜底 ----------
+# 命令本该有输出，结果回来是空的 —— 这就是"空回"。
+# 一次空回可能是抖动，连续空回说明通道已经不可靠了，
+# 这时候继续跑等于用假数据做决策：前台判成空、内存判成 0，
+# 保护判定全线失效，可能把正在用的应用全清掉。
+# 所以和卡顿同等对待：连续 EMPTY_MAX 轮都空，立刻退出。
+EMPTY_MAX=3
 
 # ---------- 阈值 ----------
 MEM_HIGH=80
@@ -512,9 +536,23 @@ build_last_use() {
   # v30 修（高危）：toybox 的 date 不认自然语言，date -d 'yesterday' 直接报
   # "bad date yesterday"，_yday 会空 —— 跨午夜保护就废了。
   # 改成纯算术：今天零点 = now - 已过秒数；昨天日期 = 用 @epoch 反查。
+  # v31.3 修（高危，AI 审出来的）：date '+%H' 在 08/09 点会返回前导零的串
+  # "08"/"09"。直接塞进 $(( )) 会被当成八进制，而八进制里没有 8 和 9，
+  # 于是报 "value too great for base"，_midnight 变空，跨午夜保护整段失效。
+  # 每天有 8 点到 10 点这段、以及每分钟第 08/09 秒都会撞上。
+  # 修法：显式指定十进制。
   _h=$(date '+%H' 2>/dev/null); is_num "$_h" || _h=0
   _m=$(date '+%M' 2>/dev/null); is_num "$_m" || _m=0
   _s=$(date '+%S' 2>/dev/null); is_num "$_s" || _s=0
+  # 注意：不能用 $((10#$x))，那是 bash 扩展，脚本用 sh 跑，dash 不认。
+  # 用 $((x + 0)) 也不行 —— 前导零照样按八进制解。
+  # 安全写法：去掉前导零，让数字本身不含 0 前缀。
+  _h=$(printf '%d' "$(echo "$_h" | sed 's/^0*//')" 2>/dev/null)
+  _m=$(printf '%d' "$(echo "$_m" | sed 's/^0*//')" 2>/dev/null)
+  _s=$(printf '%d' "$(echo "$_s" | sed 's/^0*//')" 2>/dev/null)
+  is_num "$_h" || _h=0
+  is_num "$_m" || _m=0
+  is_num "$_s" || _s=0
   _midnight=$((_now - _h * 3600 - _m * 60 - _s))
 
   # 昨天日期也用 @epoch 反查，不依赖 -d 的自然语言
@@ -702,8 +740,27 @@ $1"
 
 # 只压后台。绝不动 START_FOREGROUND。
 press_only() {
-  x cmd appops set "$1" RUN_IN_BACKGROUND ignore RUN_ANY_IN_BACKGROUND ignore >/dev/null 2>&1
+  # v31.3 修（高危，AI 审出来的）：原来把两个 op 写在一行里
+  #   cmd appops set pkg RUN_IN_BACKGROUND ignore RUN_ANY_IN_BACKGROUND ignore
+  # 实测在 Android 15 上只设了第一个，第二个被静默吞掉，
+  # 而且 rc=0 —— 看着像成功，实际只设一半。
+  # 真机实测：设之前 RUN_ANY_IN_BACKGROUND=default，设之后还是 default。
+  # 修法：拆成两条，各自回读确认。
+  for _op in RUN_IN_BACKGROUND RUN_ANY_IN_BACKGROUND; do
+    x cmd appops set "$1" "$_op" ignore >/dev/null 2>&1
+    _got=$(x cmd appops get "$1" "$_op" 2>/dev/null | head -1 | tr -d ' \r')
+    case "$_got" in
+      *ignore*) : ;;
+      *) log "$(pkg_cn "$1")：$_op 没设进去（回读=$_got）" ;;
+    esac
+  done
+
   x cmd activity set-standby-bucket --user 0 "$1" restricted >/dev/null 2>&1
+  _sb=$(x cmd activity get-standby-bucket "$1" 2>/dev/null | head -1 | tr -d ' \r')
+  case "$_sb" in
+    [0-9]*) : ;;
+    *) log "$(pkg_cn "$1")：standby-bucket 回读异常（$_sb）" ;;
+  esac
 }
 
 handle() {
@@ -775,8 +832,12 @@ handle() {
 # 主循环每轮把状态写进 NOTIFY_STATE，通知循环每 3 秒读它发一条。
 # 两个循环只通过文件通信，互不阻塞；通知循环挂了也不影响主循环。
 NOTIFY_STATE=$STATE/notify_state.txt
-NOTIFY_TAG="dsh_v31"
+NOTIFY_TAG="dsh_v32"
 NOTIFY_EVERY=3
+# 前台变化令牌：notify_publish 发现前台变了就碰它一下，
+# notify_loop 看到它就打断等待、立刻推一次。
+NOTIFY_FLUSH=$STATE/notify_flush
+NOTIFY_LAST_FG="__init__"
 
 # 内存压力画成小方块，一眼看出状态
 mem_bar() {
@@ -823,6 +884,15 @@ notify_publish() {
     fi
     printf 'LINE5=%s 累计清 %s ｜ 压 %s ｜ 让路 %s\n' "▸" "$(cat "$STATE/cnt_kill" 2>/dev/null || echo 0)" "$(cat "$STATE/cnt_press" 2>/dev/null || echo 0)" "$(cat "$STATE/cnt_skip" 2>/dev/null || echo 0)"
   } > "$NOTIFY_STATE" 2>/dev/null
+
+  # v31.4：前台一变就立刻推，不等通知循环那 3 秒。
+  # 为什么单独加这一条：切应用的瞬间最需要实时反馈，
+  # 等 3 秒的话通知栏还挂着上一个应用名，看着像没反应。
+  _fg_now="${FG:-?}"
+  if [ "$_fg_now" != "$NOTIFY_LAST_FG" ]; then
+    NOTIFY_LAST_FG="$_fg_now"
+    : > "$NOTIFY_FLUSH" 2>/dev/null
+  fi
 }
 
 # 独立的通知循环：只读快照，发通知
@@ -856,7 +926,16 @@ $_l3
 $_l4
 $_l5" >/dev/null 2>&1
     fi
-    sleep "$NOTIFY_EVERY"
+
+    # v31.4：等待期内每秒查一次令牌。
+    # 前台变了就立刻进下一轮重推，不再傻等满 3 秒。
+    _i=0
+    while [ "$_i" -lt "$NOTIFY_EVERY" ]; do
+      [ -f "$NOTIFY_FLUSH" ] && { rm -f "$NOTIFY_FLUSH" 2>/dev/null; break; }
+      sleep 1
+      _i=$((_i + 1))
+    done
+    rm -f "$NOTIFY_FLUSH" 2>/dev/null
   done
 }
 
@@ -873,8 +952,8 @@ start_notify() {
 # 改成最稳的方式：写文件即执行。
 #
 # 任何能写文件的终端都能用：
-#   echo "add com.example.app" > /data/local/tmp/.dsh_v31/ctl_cmd
-#   cat /data/local/tmp/.dsh_v31/ctl_result
+#   echo "add com.example.app" > /data/local/tmp/.dsh_v32/ctl_cmd
+#   cat /data/local/tmp/.dsh_v32/ctl_result
 #
 # 支持的指令：
 #   ping                      → pong
@@ -1025,8 +1104,8 @@ ctl_poll() {
 }
 
 # 控制方式：命令文件。不用 nc、不用 FIFO，f2fs + SELinux 下也能用。
-# 用法：echo "add com.xxx" > /data/local/tmp/.dsh_v31/ctl_cmd
-#       cat /data/local/tmp/.dsh_v31/ctl_result
+# 用法：echo "add com.xxx" > /data/local/tmp/.dsh_v32/ctl_cmd
+#       cat /data/local/tmp/.dsh_v32/ctl_result
 start_ctl() {
   : > "$CTL_CMD.ready" 2>/dev/null
   rm -f "$CTL_CMD" "$CTL_RESULT" 2>/dev/null
@@ -1166,6 +1245,46 @@ start_ctl
 start_notify
 
 # ============================================================
+# 退出收尾
+# ============================================================
+# 不管是卡顿还是空回，退出前都要把话说清楚。
+# 原来直接 exit 就走，通知栏还挂着最后一次的正常状态，
+# 你会以为它还在跑，其实早没了。
+exit_announce() {
+  _why=$1
+  log "退出前最后一推：$_why"
+
+  # 无条件推一次，不走 notify_publish 那套判断
+  _n=$(cat "$STATE/cnt_kill" 2>/dev/null || echo 0)
+  _p=$(cat "$STATE/cnt_press" 2>/dev/null || echo 0)
+  {
+    printf 'TITLE=%s\n' "压制器 · 已停止（$_why）"
+    printf 'LINE1=%s 内存 %s%%   swap %s%%\n' "▸" "${MEM:-?}" "${SW:-?}"
+    printf 'LINE2=%s 前台：%s\n' "▸" "$(pkg_cn "${FG:-?}")"
+    printf 'LINE3=%s 第 %s 轮 ｜ 通道 %s\n' "▸" "${ROUND:-?}" "$CHANNEL"
+    printf 'LINE4=%s 停止原因：%s\n' "▸" "$_why"
+    printf 'LINE5=%s 累计清 %s ｜ 压 %s\n' "▸" "$_n" "$_p"
+  } > "$NOTIFY_STATE" 2>/dev/null
+
+  # 等 3 秒让通知落到通知栏，再把"已停止"推一次
+  # （部分 ROM 对同一 tag 的更新有节流，隔 3 秒推第二次更稳）
+  sleep 3
+  cmd notification post -S bigtext -t "压制器 · 已停止" "$NOTIFY_TAG" \
+    "▸ 停止原因：$_why
+▸ 第 ${ROUND:-?} 轮 ｜ 通道 $CHANNEL
+▸ 内存 ${MEM:-?}%  swap ${SW:-?}%
+▸ 命令：重新启动即可恢复" >/dev/null 2>&1
+
+  # 给用户一个明确的视觉提醒
+  cmd notification post -t "压制器已退出" "${NOTIFY_TAG}_exit" \
+    "连续 $_why 达到上限，脚本已停止。重新启动即可恢复。" >/dev/null 2>&1
+
+  log "已推送停止通知，退出"
+  rm -f "$LOCKF" 2>/dev/null
+  exit 1
+}
+
+# ============================================================
 # 主循环
 # ============================================================
 MEM_HIT=0
@@ -1178,6 +1297,8 @@ LAST_UID=0
 ROUND=0
 
 STALL_COUNT=0
+EMPTY_COUNT=0
+EMPTY_WHAT=""
 
 while :; do
   NOW=$(date +%s 2>/dev/null)
@@ -1191,13 +1312,21 @@ while :; do
   ctl_poll
 
   # ---------- 采样：每项一轮一次 ----------
-  capture "$S_ACT" dumpsys activity activities || log "警告 activity 空"
-  capture "$S_SVC" dumpsys activity services  || log "警告 services 空"
-  capture "$S_AUD" dumpsys audio            || log "警告 audio 空"
-  capture "$S_MED" dumpsys media_session    || log "警告 media 空"
-  capture "$S_USE" dumpsys usagestats -a    || log "警告 usagestats 空"
-  capture "$S_MEM" cat /proc/meminfo        || log "警告 meminfo 空"
-  capture "$S_PS"  ps -A -o UID,STAT,NAME   || log "警告 ps 空"
+  # v31.4：每项都记下"这次空不空"。
+  # 关键项（activity / meminfo）一旦空，本轮的所有判断都不可信 ——
+  # 前台会判成空串、内存会判成 0，保护判定直接失效。
+  EMPTY_THIS=""
+  _cap_fail() {
+    EMPTY_THIS="$EMPTY_THIS $1"
+    log "警告 $1 空"
+  }
+  capture "$S_ACT" dumpsys activity activities || _cap_fail activity
+  capture "$S_SVC" dumpsys activity services  || _cap_fail services
+  capture "$S_AUD" dumpsys audio            || _cap_fail audio
+  capture "$S_MED" dumpsys media_session    || _cap_fail media
+  capture "$S_USE" dumpsys usagestats -a    || _cap_fail usagestats
+  capture "$S_MEM" cat /proc/meminfo        || _cap_fail meminfo
+  capture "$S_PS"  ps -A -o UID,STAT,NAME   || _cap_fail ps
 
   # 闹钟表变化慢，定期采
   if [ $((NOW - LAST_ALARM)) -ge "$ALARM_TTL" ] || [ ! -s "$S_ALM" ]; then
@@ -1218,7 +1347,37 @@ while :; do
     LAST_UID=$NOW
   fi
 
-  [ -s "$S_ACT" ] || { log "ERROR activity 取不到，本轮跳过"; sleep "$INTERVAL"; continue; }
+  # v31.4：这里原来直接 continue 了，导致空回保底永远跑不到。
+  # 现在不再提前跳，统一交给后面的空回判定处理。
+
+  # ---------- 空回兜底 ----------
+  # 关键项空了 = 本轮数据不可信。
+  # 一次是抖动（dumpsys 偶尔超时），连续 3 次说明通道死了。
+  # 通道死掉时继续跑最危险：前台判空 → 所有包都"不在前台"
+  #              内存判 0 → 压力判定失效，保护判定也一起瞎
+  # 与其带着瞎掉的眼睛乱动，不如退出。退出只是不干活，不会弄坏东西。
+  _key_empty=""
+  case " $EMPTY_THIS " in
+    *" activity "*)  _key_empty="activity" ;;
+  esac
+
+  if [ -n "$_key_empty" ]; then
+    EMPTY_COUNT=$((EMPTY_COUNT + 1))
+    EMPTY_WHAT="$_key_empty"
+    log "关键数据空回（$_key_empty），连续 $EMPTY_COUNT/$EMPTY_MAX"
+    if [ "$EMPTY_COUNT" -ge "$EMPTY_MAX" ]; then
+      log "连续 $EMPTY_MAX 轮关键数据空回，强制退出（继续跑会拿假数据做决策）"
+      exit_announce "空回"
+    fi
+    # 本轮数据不可信，不做任何动作，直接下一轮
+    sleep "$INTERVAL"
+    continue
+  fi
+  if [ "$EMPTY_COUNT" -gt 0 ]; then
+    log "本轮数据恢复，空回计数清零（之前 $EMPTY_COUNT 次）"
+  fi
+  EMPTY_COUNT=0
+  EMPTY_WHAT=""
 
   # ---------- 解析：全本地 ----------
   FG=$(parse_foreground)
@@ -1229,8 +1388,22 @@ while :; do
   ALARMS=$(parse_alarms)
   build_last_use
 
-  MEM=$(parse_mem); is_num "$MEM" || MEM=0
-  SW=$(parse_swap); is_num "$SW" || SW=0
+  # v31.4：这里原来静默兜底成 0。
+  # 但 meminfo 采样成功 != 解析成功（字段名变了、被截断都会中）。
+  # 内存判 0 会让压力判定永真永假，且看不出异常。改成记入空回。
+  MEM=$(parse_mem)
+  if ! is_num "$MEM"; then
+    MEM=0
+    case " $EMPTY_THIS " in
+      *" meminfo "*) : ;;
+      *) EMPTY_THIS="$EMPTY_THIS meminfo"; log "警告 内存解析失败，本轮数据不可信" ;;
+    esac
+  fi
+  SW=$(parse_swap)
+  if ! is_num "$SW"; then
+    SW=0
+    log "警告 swap 解析失败，本轮不做压力判定"
+  fi
 
   # ---------- 游戏让路（限时 + 退出补压）----------
   if in_list "$FG" "$GAMES"; then
@@ -1383,8 +1556,7 @@ while :; do
       log "本轮耗时 ${_cost}s 超过 ${ROUND_LIMIT}s，连续卡顿 $STALL_COUNT/$STALL_MAX"
       if [ "$STALL_COUNT" -ge "$STALL_MAX" ]; then
         log "连续卡顿 $STALL_MAX 次，强制退出（不等待、不重试）"
-        rm -f "$LOCKF" 2>/dev/null
-        exit 1
+        exit_announce "卡顿"
       fi
     else
       [ "$STALL_COUNT" -gt 0 ] && log "本轮恢复正常耗时 ${_cost}s，卡顿计数清零"

@@ -1,4 +1,4 @@
-# v31-suppressor
+# v32-suppressor
 
 安卓后台压制脚本。一条 sh 脚本，不用 root，靠 adb 通道干活。
 
@@ -12,6 +12,8 @@
 | **压力清理** | 内存或 swap 连续两轮超阈值才动手，清完立刻复测，没降下来就换目标 |
 | **游戏让路** | 游戏在前台时最长让 40 分钟，超限只清系统侧非必要进程，绝不碰游戏本身；退出游戏当轮立刻补一轮清理 |
 | **卡顿兜底** | 单轮超过 90 秒算卡一次，连续 3 次强制退出。卡住的脚本比没脚本更糟——占着锁、抢 CPU、还不干活 |
+| **空回兜底** | 关键采样连续 3 轮取回空值就退出。数据一空，前台判定全失效，所有包都会被判成"不在前台"，保护链形同虚设 |
+| **体面退出** | 不管卡顿还是空回退出，都先写停止快照、推 bigtext 通知、隔 3 秒再推一条独立提醒。不会被误认为"还在跑" |
 | **共享 uid 防护** | 国产 ROM 里很多 `com.vivo.*` 和 systemui 同 uid，强杀会连带把系统带走。启动时建受保护 uid 集合，命中就跳过，一个 `am` 命令都不发 |
 | **状态通知** | 每 3 秒刷一次通知，内存条、swap 条、前台应用、轮数、最近干了什么 |
 | **控制端口** | 不用 nc、不用 FIFO，走命令文件。任何能往文件写一行字的终端都能操作 |
@@ -28,15 +30,15 @@
 
 ```sh
 # 拷到手机
-adb push v31_main.sh /data/local/tmp/
-adb shell chmod 755 /data/local/tmp/v31_main.sh
+adb push v32_main.sh /data/local/tmp/
+adb shell chmod 755 /data/local/tmp/v32_main.sh
 
 # 启动（必须脱离 adb 会话，否则 adb 断开时脚本会被带走）
-adb shell 'sh -c "(nohup setsid sh /data/local/tmp/v31_main.sh >/dev/null 2>&1 &)"'
+adb shell 'sh -c "(nohup setsid sh /data/local/tmp/v32_main.sh >/dev/null 2>&1 &)"'
 
 # 看状态
-adb shell cat /data/local/tmp/.dsh_v31/notify_state.txt
-adb shell tail -20 /data/local/tmp/.dsh_v31/main.log
+adb shell cat /data/local/tmp/.dsh_v32/notify_state.txt
+adb shell tail -20 /data/local/tmp/.dsh_v32/main.log
 ```
 
 ## 配置
@@ -58,12 +60,13 @@ SWAP_HIGH=82             # swap 阈值 %
 GAME_MAX=40              # 游戏让路最长多少分钟
 ROUND_LIMIT=90           # 单轮耗时上限，超了算卡一次
 STALL_MAX=3              # 连续卡几次强制退出
+EMPTY_MAX=3              # 连续几轮关键数据空回就强制退出
 ```
 
 `EXTRA_KEEP` 也可以从环境变量传：
 
 ```sh
-EXTRA_KEEP="com.example.myapp com.example.another" sh v31_main.sh
+EXTRA_KEEP="com.example.myapp com.example.another" sh v32_main.sh
 ```
 
 ## 控制端口
@@ -72,10 +75,10 @@ EXTRA_KEEP="com.example.myapp com.example.another" sh v31_main.sh
 
 ```sh
 # 发指令（必须带换行）
-echo "add com.example.app" > /data/local/tmp/.dsh_v31/ctl_cmd
+echo "add com.example.app" > /data/local/tmp/.dsh_v32/ctl_cmd
 
 # 看结果
-cat /data/local/tmp/.dsh_v31/ctl_result
+cat /data/local/tmp/.dsh_v32/ctl_result
 ```
 
 可用命令：`ping` / `list` / `add <包名>` / `del <包名>` / `status`
@@ -105,8 +108,34 @@ $STATE/notify_state.txt  通知快照，五行
 $STATE/cnt_kill        累计清理次数
 ```
 
-`$STATE` 默认 `/data/local/tmp/.dsh_v31`，可以用 `DSH_STATE` 环境变量改。
+`$STATE` 默认 `/data/local/tmp/.dsh_v32`，可以用 `DSH_STATE` 环境变量改。
 
 ## 许可
 
 MIT
+
+## 更新记录
+
+### v32（2026-12-08）
+
+**新增**
+
+- **空回兜底**：`activity` 连续 3 轮取回空值就强制退出（`EMPTY_MAX`）。
+  数据一空，前台判定全失效，所有包都会被判成"不在前台"，保护链形同虚设。这时继续跑比停下来危险得多。
+- **体面退出**：不管卡顿还是空回退出，都先写停止快照 → 推 bigtext 通知 → 隔 3 秒再推一条独立提醒。
+  原来直接 `exit`，通知栏还挂着上一次的正常状态，看着像还在干活。
+- **前台变化立即刷新**：不再等那 3 秒节拍。前台包名一变，通知立刻跟上。
+
+**修复**
+
+- **（高危）八进制陷阱**：`date '+%H'` 在 08/09 点返回带前导零的 `08`/`09`，
+  直接进 `$(( ))` 会被当八进制而报 `value too great for base`，`_midnight` 变空，
+  **跨午夜保护整段失效**。每天 8–10 点、每分第 8/9 秒都会中招。
+  注意 `$((10#$x))` 是 bash 扩展、`dash` 不认，所以改成去掉前导零。
+- **（高危）appops 只设一半**：`cmd appops set pkg OP1 ignore OP2 ignore` 只生效第一个。
+  真机实测：设前 `RUN_ANY_IN_BACKGROUND=default`，设完还是 `default`，但 `rc=0`——看着成功，实际只设一半。
+  改成两条分开设 + 回读确认。
+
+### v31
+
+七道保护判定、压力清理、游戏限时让路、卡顿强制退出、共享 uid 防护、命令文件控制端口。
