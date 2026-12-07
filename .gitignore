@@ -1,0 +1,5 @@
+*.log
+*.bak*
+.DS_Store
+data/
+auths/

@@ -1,0 +1,1396 @@
+#!/system/bin/sh
+# ============================================================
+# DSH 后台管家 v31（2026-12-07）
+#
+# ---------- v31 修的三条（第三轮审出来的）----------
+#   1.（高危）handle() 只查 uid_of，不查这个 uid 是否属于受保护包。
+#      vivo 系一堆 com.vivo.* 共享 uid，SYS_JUNK 里若有一个和 systemui 同 uid，
+#      force-stop 就连带把系统带走。v23 有 check_uid_safe，v30 重写时漏了，补回。
+#      启动时先把所有 NEVER 包的 uid 建成集合，handle 第一道就拦。
+#   2. ctl del 只从 NEVER 删，不从 DEAD_PKGS 删。用户删了黑名单里的包，
+#      handle 开头 in_dead 仍然 return，改了等于没改。del 要同时清两处。
+#   3. ctl_poll 用 head -1 读命令文件，可能读到写一半的行。改成要求整行以
+#      换行结尾才认，否则下一轮再读。
+#
+# DSH 后台管家 v30（2026-12-07）
+#
+# 第十次重写。前九代的问题都是同一个：能做就做，结果越界。
+# 这一版先把「不做什么」钉死，再写做什么。
+#
+# ============================================================
+# 三条底线（违反任何一条就是 bug）
+# ============================================================
+#
+# 【底线一】绝不写不可恢复的状态
+#   appops 的 deny、START_FOREGROUND deny 这类写进去脚本退出也不恢复，
+#   用户下次正常打开应用会莫名坏掉，而且想不到是谁干的。
+#   本脚本只用：RUN_IN_BACKGROUND ignore / RUN_ANY_IN_BACKGROUND ignore
+#   和 set-standby-bucket restricted。这三样都能用 allow / active 一键还原，
+#   并且系统重启后也会重新评估。v28 的 START_FOREGROUND deny 已永久移除。
+#
+# 【底线二】绝不逐包 fork 远程命令
+#   dumpsys / ps / pm / cat 一轮各采一次，落文件，判定全在本地 awk。
+#   绝不在循环里对每个包再调一次远程命令。
+#   代价是数据最多旧 30 秒，但换来主循环绝不会卡死。
+#
+# 【底线三】绝不做全局压制
+#   cmd deviceidle force-idle 会把所有应用一起压住，连带把受保护的闹钟也延迟。
+#   这和「保护有闹钟的包」直接矛盾。本脚本不做 Doze。
+#
+# ============================================================
+# 保护判定（命中任一就不动）
+# ============================================================
+#   1. 永不动名单
+#   2. 前台 / 可见
+#   3. 最近 3 分钟内有交互（含跨午夜）
+#   4. 正在放音（media_session PLAYING）
+#   5. 持有音频焦点
+#   6. 有未触发的闹钟
+#   7. 有前台服务在跑
+#
+# ============================================================
+# 执行判定
+# ============================================================
+#   没进程        → 只压待机
+#   有进程        → 压待机 + force-stop + 等 2 秒复查 + 再等 1 秒复查
+#   两次都活着    → 记入本次运行的黑名单，不再强杀（避免每轮白等）
+#
+# ============================================================
+# 数据来源（一轮各一次）
+# ============================================================
+#   dumpsys activity activities    可见集合 + 前台包
+#   dumpsys activity services      前台服务包（全量）
+#   dumpsys audio                  音频焦点包
+#   dumpsys media_session          正在放音的包
+#   dumpsys alarm                  有闹钟的包
+#   dumpsys usagestats -a          最近交互时间
+#   cat /proc/meminfo              内存与 swap
+#   ps -A -o UID,STAT,NAME         进程数
+#   pm list packages -U            uid 表（每小时刷一次）
+#
+# ============================================================
+
+VERSION="v31"
+STATE=${DSH_STATE:-/data/local/tmp/.dsh_v31}
+LOGF=$STATE/main.log
+LOCKF=$STATE/running.lock
+ACTLOG=$STATE/actions.log
+
+mkdir -p "$STATE" 2>/dev/null
+
+# ---------- 节奏 ----------
+INTERVAL=30          # 主循环间隔
+IDLE_GUARD=180       # 最近交互保护窗口（秒）
+SUSTAIN=2            # 连续几轮超阈值才清理
+COOLDOWN=120         # 清理后冷却
+LOGMAX=1200
+GAME_INTERVAL=30     # 游戏在前台时的复查间隔
+GAME_MAX=40          # 游戏让路最长多少分钟，超过改做系统侧轻清理
+UID_TTL=3600         # uid 表刷新间隔
+ALARM_TTL=300        # 闹钟表刷新间隔（变化慢）
+
+# ---------- 卡顿兜底 ----------
+# 一轮正常耗时上限。超过就算"卡了一次"。
+ROUND_LIMIT=90
+# 连续卡几次就强制退出。不管手机什么状态，必须退出。
+STALL_MAX=3
+
+# ---------- 阈值 ----------
+MEM_HIGH=80
+SWAP_HIGH=82
+
+# ---------- 执行通道 ----------
+ADBBIN=/data/local/tmp/adb_static
+ADBHOME=/data/local/tmp/.adbhome
+SERIAL=""
+ADB=""
+ROOT_OK=0
+ROOT_CMD=""
+CHANNEL=""
+ADB_PORTS="${DSH_ADB_PORT:-} 127.0.0.1:5555 127.0.0.1:5556 127.0.0.1:43201"
+
+# ============================================================
+# 名单
+# ============================================================
+NEVER="android
+com.android.systemui
+com.android.phone
+com.android.bluetooth
+com.android.settings
+com.android.permissioncontroller
+com.android.providers.media.module
+com.android.se
+com.android.keychain
+com.android.nfc
+com.bbk.launcher2
+com.tencent.mm
+com.tencent.mobileqq
+com.eg.android.AlipayGphone
+com.sohu.inputmethod.sogou
+com.vivo.pushservice
+com.omarea.vtools
+io.wallpaperengine.weclient
+com.google.android.gms
+com.google.android.gsf
+com.vivo.health
+com.vivo.healthservice
+com.vivo.healthwidget
+com.vivo.widget.healthcare
+com.vivo.health.deviceConn
+com.vivo.health.permanent
+cn.com.omronhealthcare.omronplus.vivo
+com.workbuddy2api.panel"
+
+OPTIONAL_KEEP="me.piebridge.brevent
+moe.shizuku.privileged.api"
+
+# 你自己的应用包名，逗号或换行分隔。
+# 放到这里而不是写死，别人 clone 下来不用改代码。
+# 例：EXTRA_KEEP="com.example.myapp"
+EXTRA_KEEP="${EXTRA_KEEP:-}"
+
+TARGETS="com.smile.gifmaker
+com.kugou.android"
+
+SYS_JUNK="com.vivo.hiboard
+com.vivo.assistant
+com.vivo.upslide
+com.vivo.aiengine
+com.vivo.ai.copilot
+com.vivo.ai.gptagent
+com.vivo.aiservice
+com.vivo.globaldragdrop
+com.vivo.magazine
+com.vivo.globalsearch
+com.vivo.smartanswer
+com.vivo.voicewakeup
+com.vivo.smartunlock
+com.vivo.sps
+com.vivo.gamewatch
+com.vivo.gamecube
+com.vivo.vhome
+com.vivo.car.networking
+com.vivo.networkimprove
+com.vivo.basemanager
+com.vivo.devicepower
+com.vivo.sdkplugin
+com.vivo.vivo3rdalgoservice
+com.vivo.smartmultiwindow
+com.vivo.vtouch
+com.vivo.floatingball
+com.bbk.updater
+com.bbk.theme
+com.bbk.iqoo.logsystem
+com.iqoo.secure
+com.android.notes
+com.vivo.email
+com.vivo.favorite
+com.vivo.musicwidgetmix
+com.vivo.timerwidget"
+
+GAMES="com.tencent.tmgp.sgame
+com.tencent.mf.uam
+com.tencent.tmgp.dfm
+com.tencent.tmgp.pubgmhd
+com.miHoYo.Yuanshen
+com.miHoYo.hkrpg
+com.tencent.lolm
+com.netease.party
+com.hypergryph.arknights
+com.levelinfinite.sgameGlobal
+com.activision.callofduty.shooter"
+
+# ============================================================
+# 包名 → 中文
+# ============================================================
+pkg_cn() {
+  case "$1" in
+    com.tencent.mm)                 echo 微信 ;;
+    com.tencent.mobileqq)           echo QQ ;;
+    com.eg.android.AlipayGphone)    echo 支付宝 ;;
+    com.smile.gifmaker)             echo 快手 ;;
+    com.kugou.android)              echo 酷狗音乐 ;;
+    com.android.systemui)           echo 系统界面 ;;
+    com.android.phone)              echo 电话 ;;
+    com.android.bluetooth)          echo 蓝牙 ;;
+    com.android.settings)           echo 设置 ;;
+    com.vivo.pushservice)           echo vivo推送 ;;
+    com.omarea.vtools)              echo Scene ;;
+    me.piebridge.brevent)           echo 黑阈 ;;
+    moe.shizuku.privileged.api)     echo Shizuku ;;
+    com.sohu.inputmethod.sogou)     echo 搜狗输入法 ;;
+    com.bbk.launcher2)              echo 桌面 ;;
+    com.tencent.tmgp.sgame)         echo 王者荣耀 ;;
+    com.tencent.mf.uam)             echo 暗区突围 ;;
+    com.tencent.tmgp.dfm)           echo 三角洲 ;;
+    com.tencent.tmgp.pubgmhd)       echo 和平精英 ;;
+    com.miHoYo.Yuanshen)            echo 原神 ;;
+    com.vivo.hiboard)               echo 负一屏 ;;
+    com.vivo.assistant)             echo 智能助理 ;;
+    com.vivo.magazine)              echo 杂志锁屏 ;;
+    com.vivo.voicewakeup)           echo 语音唤醒 ;;
+    com.vivo.globalsearch)          echo 全局搜索 ;;
+    com.vivo.smartanswer)           echo 智能接听 ;;
+    com.bbk.updater)                echo 系统更新 ;;
+    com.bbk.theme)                  echo 主题商店 ;;
+    com.iqoo.secure)                echo i管家 ;;
+    com.vivo.email)                 echo 邮件 ;;
+    *) echo "${1##*.}" ;;
+  esac
+}
+
+# ============================================================
+# 基础工具
+# ============================================================
+log() {
+  _t=$(date '+%m-%d %H:%M:%S' 2>/dev/null)
+  printf '%s %s\n' "$_t" "$*" >> "$LOGF" 2>/dev/null || \
+    printf 'LOG-FAIL %s\n' "$*" >&2
+}
+
+log_trim() {
+  _n=$(wc -l < "$LOGF" 2>/dev/null)
+  case "$_n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_n" -le "$LOGMAX" ] && return 0
+  tail -n "$LOGMAX" "$LOGF" > "$LOGF.new" 2>/dev/null || return 0
+  sync 2>/dev/null
+  mv -f "$LOGF.new" "$LOGF" 2>/dev/null
+}
+
+act() {
+  printf '%s %s %s %s %s\n' "$(date +%s 2>/dev/null)" "$1" "$2" "$3" "$4" >> "$ACTLOG" 2>/dev/null
+}
+
+is_num() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+in_list() {
+  case "
+$2
+" in *"
+$1
+"*) return 0 ;; esac
+  return 1
+}
+
+# ============================================================
+# 执行通道：root → adb → local
+# ============================================================
+detect_root() {
+  command -v su >/dev/null 2>&1 || return 1
+  _id=$(timeout 5 su -c 'id' 2>/dev/null | tr -d '\r\n')
+  case "$_id" in *uid=0*) ROOT_CMD="su -c"; return 0 ;; esac
+  _id=$(timeout 5 su 0 sh -c 'id' 2>/dev/null | tr -d '\r\n')
+  case "$_id" in *uid=0*) ROOT_CMD="su 0 sh -c"; return 0 ;; esac
+  return 1
+}
+
+# 唯一命令出口。空参数显式补 ''，否则 su -c 拼串会左移。
+x() {
+  if [ "$ROOT_OK" = "1" ]; then
+    _c=""
+    for _a in "$@"; do
+      if [ -z "$_a" ]; then _c="$_c ''"; continue; fi
+      case "$_a" in
+        *[!A-Za-z0-9_./:=@%+-]*) _c="$_c '$(printf '%s' "$_a" | sed "s/'/'\\\\''/g")'" ;;
+        *) _c="$_c $_a" ;;
+      esac
+    done
+    _c=${_c# }
+    if [ "$ROOT_CMD" = "su 0 sh -c" ]; then
+      ( trap - INT TERM HUP; timeout 20 su 0 sh -c "$_c" 2>/dev/null )
+    else
+      ( trap - INT TERM HUP; timeout 20 su -c "$_c" 2>/dev/null )
+    fi
+    return $?
+  fi
+  if [ -n "$ADB" ]; then
+    ( trap - INT TERM HUP; timeout 20 "$ADB" -s "$SERIAL" shell "$@" 2>/dev/null )
+    return $?
+  fi
+  ( trap - INT TERM HUP; timeout 20 "$@" 2>/dev/null )
+}
+
+# 采到文件。返回 0 成功且非空，1 命令失败，2 成功但空。
+capture() {
+  _dst=$1; shift
+  x "$@" > "$_dst" 2>/dev/null
+  grep -q . "$_dst" 2>/dev/null
+}
+
+setup_channel() {
+  if [ "${DSH_FORCE_CHANNEL:-}" = "local" ]; then
+    CHANNEL=local; ROOT_OK=0; ADB=""; log "通道 local（外部强制）"; return 0
+  fi
+
+  mkdir -p "$ADBHOME" 2>/dev/null
+  export HOME="$ADBHOME" ANDROID_SDK_HOME="$ADBHOME" ANDROID_USER_HOME="$ADBHOME"
+  export TMPDIR=/data/local/tmp
+
+  if detect_root; then
+    ROOT_OK=1; CHANNEL=root; ADB=""
+    log "通道 root：$ROOT_CMD"
+    return 0
+  fi
+
+  [ -x "$ADBBIN" ] || { CHANNEL=local; log "通道 local（无 adb_static）"; return 1; }
+
+  timeout 15 "$ADBBIN" start-server >/dev/null 2>&1
+
+  _on=$(timeout 10 "$ADBBIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+  if [ "$(printf '%s\n' "$_on" | grep -c .)" -eq 1 ] && [ -n "$_on" ]; then
+    SERIAL=$_on; ADB=$ADBBIN
+    if [ "$(timeout 5 "$ADBBIN" -s "$SERIAL" shell echo a 2>/dev/null | tr -d '\r\n')" = "a" ]; then
+      CHANNEL=adb; log "通道 adb：复用在线 $SERIAL"; return 0
+    fi
+  fi
+
+  for _p in $ADB_PORTS; do
+    [ -z "$_p" ] && continue
+    timeout 8 "$ADBBIN" connect "$_p" >/dev/null 2>&1
+    sleep 1
+    if [ "$(timeout 8 "$ADBBIN" devices 2>/dev/null | awk -v s="$_p" '$1==s {print $2}')" = "device" ]; then
+      SERIAL=$_p; ADB=$ADBBIN; CHANNEL=adb
+      log "通道 adb：连上 $SERIAL"
+      return 0
+    fi
+  done
+
+  CHANNEL=local
+  log "通道 local（ADB 全失败）"
+  return 1
+}
+
+channel_ok() {
+  [ "$CHANNEL" = "local" ] && return 0
+  if [ "$CHANNEL" = "root" ]; then
+    [ "$(x echo r 2>/dev/null | tr -d '\r\n')" = "r" ] && return 0
+    log "root 无响应，重探"
+    detect_root && return 0
+    log "root 失效，切 ADB"
+    ROOT_OK=0; setup_channel; return $?
+  fi
+  [ "$(timeout 5 "$ADB" -s "$SERIAL" shell echo a 2>/dev/null | tr -d '\r\n')" = "a" ] && return 0
+  log "adb 断开，重连"
+  "$ADBBIN" disconnect "$SERIAL" >/dev/null 2>&1
+  setup_channel
+  return $?
+}
+
+# ============================================================
+# 采样文件
+# ============================================================
+S_ACT=$STATE/s_activity.txt
+S_SVC=$STATE/s_services.txt
+S_AUD=$STATE/s_audio.txt
+S_MED=$STATE/s_media.txt
+S_ALM=$STATE/s_alarm.txt
+S_USE=$STATE/s_usage.txt
+S_MEM=$STATE/s_mem.txt
+S_PS=$STATE/s_ps.txt
+S_UID=$STATE/s_uid.txt
+
+# ---- 解析：全是本地 awk，零远程调用 ----
+
+# 前台包
+parse_foreground() {
+  awk '
+    /topResumedActivity=/ || /ResumedActivity:[ \t]/ {
+      l = $0
+      sub(/^.*(topResumedActivity=|ResumedActivity:[ \t]+)/, "", l)
+      if (match(l, /u[0-9]+ [A-Za-z][A-Za-z0-9._]*\//)) {
+        s = substr(l, RSTART, RLENGTH)
+        sub(/^u[0-9]+ /, "", s); sub(/\/$/, "", s); print s; exit
+      }
+    }' "$S_ACT" 2>/dev/null
+}
+
+# 可见集合
+parse_visible() {
+  awk '
+    /^[ \t]*\*?[ \t]*Task\{/ { inT = ($0 ~ /visible=true/); next }
+    inT && /^[ \t]*\* / && !/Task\{/ { inT = 0 }
+    inT {
+      if (match($0, /u[0-9]+ [A-Za-z][A-Za-z0-9._]*\//)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^u[0-9]+ /, "", s); sub(/\/$/, "", s); print s
+      }
+    }' "$S_ACT" 2>/dev/null | sort -u
+}
+
+# 有前台服务的包（全量解析，不是每包一次）
+parse_fgsvc() {
+  awk '
+    /^[ \t]*\*?[ \t]*ServiceRecord\{/ { pkg = "" }
+    /packageName=/ {
+      l = $0; sub(/^.*packageName=/, "", l); sub(/[ \t].*$/, "", l)
+      if (l != "") pkg = l
+    }
+    /isForeground=true/ { if (pkg != "") print pkg }
+  ' "$S_SVC" 2>/dev/null | sort -u
+}
+
+# 正在放音（media_session PLAYING）
+parse_playing() {
+  awk '
+    /^[ \t]*package=/ {
+      l = $0; sub(/^[ \t]*package=/, "", l); sub(/[ \t].*$/, "", l)
+      if (l != "") cur = l
+      next
+    }
+    /active=false/ { cur = ""; next }
+    /state=PlaybackState/ && /state=PLAYING\(3\)/ {
+      if (cur != "") { print cur; cur = "" }
+    }' "$S_MED" 2>/dev/null | sort -u
+}
+
+# 持有音频焦点
+parse_focus() {
+  awk '
+    /Audio Focus stack entries/ { inf = 1; next }
+    inf && /^[[:space:]]*$/ { inf = 0; next }
+    inf && /pack: / {
+      if (match($0, /pack: [A-Za-z][A-Za-z0-9._]*/)) {
+        print substr($0, RSTART + 6, RLENGTH - 6)
+      }
+    }' "$S_AUD" 2>/dev/null | sort -u
+}
+
+# 有闹钟的包：直接抠 tag=*walarm*: 后面的包名，去重
+parse_alarms() {
+  awk '
+    function emit(tok) {
+      p = tok
+      sub(/\/.*$/, "", p)
+      sub(/:.*$/, "", p)
+      if (p ~ /^[A-Za-z][A-Za-z0-9._]*\.[A-Za-z0-9._]+$/) print p
+    }
+    {
+      line = $0
+      while (match(line, /tag=\*walarm\*:[A-Za-z][A-Za-z0-9._:]*/)) {
+        emit(substr(line, RSTART + 13, RLENGTH - 13))
+        line = substr(line, RSTART + RLENGTH)
+      }
+      line = $0
+      while (match(line, /procName=[A-Za-z][A-Za-z0-9._:]*/)) {
+        emit(substr(line, RSTART + 9, RLENGTH - 9))
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }' "$S_ALM" 2>/dev/null | sort -u
+}
+
+# 内存 / swap 百分比
+parse_mem() {
+  awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if(t>0) printf "%d", (t-a)*100/t; else print 0}' "$S_MEM" 2>/dev/null
+}
+parse_swap() {
+  awk '/^SwapTotal:/ {t=$2} /^SwapFree:/ {f=$2} END {if(t>0) printf "%d", (t-f)*100/t; else print 0}' "$S_MEM" 2>/dev/null
+}
+
+# 进程数（从快照读，不 fork）
+proc_count() {
+  _u=$1
+  is_num "$_u" || { echo 0; return; }
+  [ -s "$S_PS" ] || { echo 0; return; }
+  awk -v u="$_u" 'NR>1 && $1==u && $2 !~ /^[ZX]/ {c++} END {print c+0}' "$S_PS" 2>/dev/null
+}
+
+uid_of() {
+  awk -v p="$1" '$1==p {print $2; exit}' "$S_UID" 2>/dev/null
+}
+
+# 最近交互：包 → 距现在秒数
+# v30：时间戳用"今天零点 epoch + 当天秒数"算，不依赖字符串位置固定的下刀点。
+# 跨午夜兜底：昨天的事件如果落在 now-86400 的窗口内也算。
+build_last_use() {
+  _now=$(date +%s 2>/dev/null)
+  is_num "$_now" || return 1
+  _today=$(date '+%Y-%m-%d' 2>/dev/null)
+
+  # v30 修（高危）：toybox 的 date 不认自然语言，date -d 'yesterday' 直接报
+  # "bad date yesterday"，_yday 会空 —— 跨午夜保护就废了。
+  # 改成纯算术：今天零点 = now - 已过秒数；昨天日期 = 用 @epoch 反查。
+  _h=$(date '+%H' 2>/dev/null); is_num "$_h" || _h=0
+  _m=$(date '+%M' 2>/dev/null); is_num "$_m" || _m=0
+  _s=$(date '+%S' 2>/dev/null); is_num "$_s" || _s=0
+  _midnight=$((_now - _h * 3600 - _m * 60 - _s))
+
+  # 昨天日期也用 @epoch 反查，不依赖 -d 的自然语言
+  _yday=$(date -d "@$((_midnight - 86400))" '+%Y-%m-%d' 2>/dev/null)
+  [ -z "$_yday" ] && _yday="__none__"
+
+  is_num "$_midnight" || return 1
+
+  awk -v now="$_now" -v mid="$_midnight" -v win="$IDLE_GUARD" \
+      -v today="$_today" -v yday="$_yday" '
+    {
+      # 抠 time="YYYY-MM-DD HH:MM:SS"
+      if (!match($0, /time="[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]"/)) next
+      ts = substr($0, RSTART + 6, 19)
+      dstr = substr(ts, 1, 10)
+
+      # 事件类型必须在 ACTIVITY_RESUMED / ACTIVITY_PAUSED
+      if ($0 !~ /type=ACTIVITY_(RESUMED|PAUSED)/) next
+
+      if (!match($0, /package=[A-Za-z][A-Za-z0-9._]*/)) next
+      p = substr($0, RSTART + 8, RLENGTH - 8)
+
+      th = substr(ts, 12, 2) + 0
+      tm = substr(ts, 15, 2) + 0
+      tc = substr(ts, 18, 2) + 0
+      if (th > 23 || tm > 59 || tc > 59) next
+
+      if (dstr == today) {
+        ev = mid + th*3600 + tm*60 + tc
+      } else if (dstr == yday) {
+        ev = mid - 86400 + th*3600 + tm*60 + tc
+      } else {
+        next
+      }
+
+      d = now - ev
+      if (d < 0) d = 0
+      if (d <= win) {
+        if (!(p in b) || d < b[p]) b[p] = d
+      }
+    }
+    END { for (k in b) printf "%s=%d\n", k, b[k] }' "$S_USE" > "$STATE/last_use.txt" 2>/dev/null
+  return 0
+}
+
+last_use_secs() {
+  awk -v p="$1" -F= '$1==p {print $2; exit}' "$STATE/last_use.txt" 2>/dev/null
+}
+
+# ============================================================
+# 保护判定
+# 返回 0 = 可以动；1 = 保护中，原因写 PROT_WHY
+# ============================================================
+PROT_WHY=""
+protected() {
+  _p=$1
+  PROT_WHY=""
+
+  in_list "$_p" "$NEVER" && { PROT_WHY="永不动名单"; return 1; }
+
+  if printf '%s\n' "$VIS" | grep -qxF "$_p"; then
+    PROT_WHY="可见"; return 1
+  fi
+  if [ "$FG" = "$_p" ]; then
+    PROT_WHY="前台"; return 1
+  fi
+
+  _ago=$(last_use_secs "$_p")
+  if is_num "$_ago" && [ "$_ago" -lt "$IDLE_GUARD" ]; then
+    PROT_WHY="刚用过${_ago}秒前"; return 1
+  fi
+
+  if printf '%s\n' "$PLAYING" | grep -qxF "$_p"; then
+    PROT_WHY="正在放声音"; return 1
+  fi
+  if printf '%s\n' "$FOCUS" | grep -qxF "$_p"; then
+    PROT_WHY="持有音频焦点"; return 1
+  fi
+  if printf '%s\n' "$ALARMS" | grep -qxF "$_p"; then
+    PROT_WHY="有闹钟在等"; return 1
+  fi
+  if printf '%s\n' "$FGSVC" | grep -qxF "$_p"; then
+    PROT_WHY="前台服务在跑"; return 1
+  fi
+
+  return 0
+}
+
+# 路径安全：只认反向域名形式的包名。
+# 用途是把清单变量按空白硬切之后，丢弃空串和意外拼接出的垃圾。
+is_unit() {
+  case "$1" in
+    ""|.*|*..*|*/*|*[!A-Za-z0-9._]*) return 1 ;;
+  esac
+  case "$1" in
+    *.*.*|*.*) return 0 ;;
+  esac
+  return 1
+}
+
+# 退出游戏后的补压判定：比 protected() 松一档。
+# 刚退出游戏时王者/微信这类常常还挂着短暂的前台残留和音频焦点，
+# 用完整保护链会把 TARGETS 全挡掉，补压就白做了。
+# 但仍然守三条硬线：永不动名单、可见窗口、刚用过、前台服务。
+protected_soft() {
+  _p=$1
+  PROT_WHY=""
+  in_list "$_p" "$NEVER" && { PROT_WHY="永不动名单"; return 1; }
+  if printf '%s\n' "$VIS" | grep -qxF "$_p"; then
+    PROT_WHY="可见"; return 1
+  fi
+  _ago=$(last_use_secs "$_p")
+  if is_num "$_ago" && [ "$_ago" -lt 60 ]; then
+    PROT_WHY="刚用过${_ago}秒前"; return 1
+  fi
+  if printf '%s\n' "$FGSVC" | grep -qxF "$_p"; then
+    PROT_WHY="前台服务在跑"; return 1
+  fi
+  return 0
+}
+# 受保护包的 uid 集合，启动时建一次。
+# v31 修（高危）：v30 的 handle() 只查 uid_of，不查这个 uid 是不是
+# 受保护包的 uid。vivo 系很多 com.vivo.* 共享 uid —— SYS_JUNK 里若有一个
+# 和 systemui 同 uid，force-stop 就连带把系统带走。
+# v23 有 check_uid_safe，v30 重写时漏了，这里补回。
+PROTECTED_UIDS=""
+
+build_protected_uids() {
+  PROTECTED_UIDS=""
+  _n=0
+  while IFS= read -r _pk; do
+    [ -z "$_pk" ] && continue
+    _u=$(uid_of "$_pk")
+    is_num "$_u" || continue
+    case " $PROTECTED_UIDS " in
+      *" $_u "*) continue ;;
+    esac
+    PROTECTED_UIDS="$PROTECTED_UIDS $_u"
+    _n=$((_n + 1))
+  done <<NEVERLIST
+$NEVER
+NEVERLIST
+  log "受保护 uid 集合：$_n 个（$(printf '%s' "$PROTECTED_UIDS" | wc -w) 个 uid）"
+}
+
+# 返回 0 = 安全可以动，1 = 与受保护包同 uid，绝对不动
+uid_safe() {
+  _u=$1
+  is_num "$_u" || return 1
+  case " $PROTECTED_UIDS " in
+    *" $_u "*) return 1 ;;
+  esac
+  return 0
+}
+
+# 最近干过的活（拼成一行，给通知用）
+BREADCRUMB=""
+push_bread() {
+  BREADCRUMB="$1"
+}
+
+# 计数器
+cnt_inc() {
+  _f=$STATE/cnt_$1
+  _v=$(cat "$_f" 2>/dev/null)
+  is_num "$_v" || _v=0
+  printf '%s' "$((_v + 1))" > "$_f" 2>/dev/null
+}
+
+DEAD_PKGS=""
+in_dead() {
+  case "
+$DEAD_PKGS
+" in *"
+$1
+"*) return 0 ;; esac
+  return 1
+}
+mark_dead() {
+  in_dead "$1" && return 0
+  DEAD_PKGS="$DEAD_PKGS
+$1"
+  log "$(pkg_cn "$1")：加入黑名单（两次确认仍在跑，本次不再强杀）"
+}
+
+# 只压后台。绝不动 START_FOREGROUND。
+press_only() {
+  x cmd appops set "$1" RUN_IN_BACKGROUND ignore RUN_ANY_IN_BACKGROUND ignore >/dev/null 2>&1
+  x cmd activity set-standby-bucket --user 0 "$1" restricted >/dev/null 2>&1
+}
+
+handle() {
+  _p=$1
+  in_dead "$_p" && return 1
+
+  _uid=$(uid_of "$_p")
+  if ! is_num "$_uid"; then
+    log "$(pkg_cn "$_p")：uid 取不到，跳过"
+    return 1
+  fi
+
+  # v31：第一道闸。与任何受保护包同 uid 就整包不动 —— 连压待机也不行，
+  # 因为 appops / 桶也是按 uid 生效的，会把 systemui 一起压进待机桶。
+  if ! uid_safe "$_uid"; then
+    log "拦截 $(pkg_cn "$_p")：与受保护包共享 uid=$_uid，不做任何动作"
+    cnt_inc skip
+    push_bread "$(date '+%H:%M') $(pkg_cn "$_p") uid 冲突→拦截"
+    act blocked "$_p" 0 0
+    return 1
+  fi
+
+  _before=$(proc_count "$_uid")
+  is_num "$_before" || _before=0
+
+  press_only "$_p"
+
+  if [ "$_before" -eq 0 ]; then
+    act standby "$_p" 0 0
+    cnt_inc press
+    push_bread "$(date '+%H:%M') $(pkg_cn "$_p") 没在跑→压待机"
+    log "$(pkg_cn "$_p")：没在跑，已压待机"
+    return 0
+  fi
+
+  x am force-stop "$_p" >/dev/null 2>&1
+
+  # force-stop 是异步的。等 2 秒查一次，非零再等 1 秒查第二次。
+  # 两次都非零才判死，避免"没死透"被误判导致永久放过。
+  sleep 2
+  x ps -A -o UID,STAT,NAME > "$S_PS" 2>/dev/null
+  _after=$(proc_count "$_uid")
+  is_num "$_after" || _after="-1"
+  if [ "$_after" != "0" ]; then
+    sleep 1
+    x ps -A -o UID,STAT,NAME > "$S_PS" 2>/dev/null
+    _after=$(proc_count "$_uid")
+    is_num "$_after" || _after="?"
+  fi
+  act kill "$_p" "$_before" "$_after"
+
+  if [ "$_after" = "0" ]; then
+    cnt_inc kill
+    push_bread "$(date '+%H:%M') $(pkg_cn "$_p") 清掉 $_before 个进程"
+    log "$(pkg_cn "$_p")：已清掉（$_before 个进程全灭）"
+    return 0
+  fi
+
+  cnt_inc press
+  push_bread "$(date '+%H:%M') $(pkg_cn "$_p") 杀不掉→降级"
+  log "$(pkg_cn "$_p")：两次确认仍在跑（剩 $_after 个），降级为只压制"
+  mark_dead "$_p"
+  return 0
+}
+
+# ============================================================
+# 状态通知（内置，不再外挂）
+# ============================================================
+# 主循环每轮把状态写进 NOTIFY_STATE，通知循环每 3 秒读它发一条。
+# 两个循环只通过文件通信，互不阻塞；通知循环挂了也不影响主循环。
+NOTIFY_STATE=$STATE/notify_state.txt
+NOTIFY_TAG="dsh_v31"
+NOTIFY_EVERY=3
+
+# 内存压力画成小方块，一眼看出状态
+mem_bar() {
+  _v=$1
+  case "$_v" in ''|*[!0-9]*) echo "▱▱▱▱▱"; return ;; esac
+  _n=0
+  [ "$_v" -ge 20 ] && _n=1
+  [ "$_v" -ge 40 ] && _n=2
+  [ "$_v" -ge 60 ] && _n=3
+  [ "$_v" -ge 80 ] && _n=4
+  [ "$_v" -ge 90 ] && _n=5
+  _b=""
+  _i=0
+  while [ "$_i" -lt 5 ]; do
+    if [ "$_i" -lt "$_n" ]; then _b="$_b▰"; else _b="$_b▱"; fi
+    _i=$((_i + 1))
+  done
+  printf '%s' "$_b"
+}
+
+# 主循环每轮调一次：把当前状态落盘
+notify_publish() {
+  _last=$(tail -1 "$LOGF" 2>/dev/null | awk '
+    { i = index($0, "]"); if (i > 0) print substr($0, i + 2); else print $0 }')
+
+  # 去掉开头的时间戳（有的行自带 12-07 14:29:50）
+  _last=$(printf '%s' "$_last" | sed 's/^[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] //')
+  [ ${#_last} -gt 26 ] && _last="$(printf '%s' "$_last" | cut -c1-26)…"
+
+  _mb=$(mem_bar "${MEM:-0}")
+  _sb=$(mem_bar "${SW:-0}")
+  _dead_n=$(printf '%s' "$DEAD_PKGS" | grep -c .)
+  _bread=$(printf '%s' "$BREADCRUMB" | tr '\n' ' ')
+
+  {
+    printf 'TITLE=%s\n' "$1"
+    printf 'LINE1=%s 内存 %s %s%%   swap %s %s%%\n' "▸" "${MEM:-?}" "$_mb" "${SW:-?}" "$_sb"
+    printf 'LINE2=%s 前台：%s\n' "▸" "$(pkg_cn "${FG:-?}")"
+    printf 'LINE3=%s 第 %s 轮 ｜ 黑名单 %s 个 ｜ 通道 %s\n' "▸" "$ROUND" "$_dead_n" "$CHANNEL"
+    if [ -n "$_bread" ]; then
+      printf 'LINE4=%s 最近的活：%s\n' "▸" "$_bread"
+    else
+      printf 'LINE4=%s 最近：%s\n' "▸" "$_last"
+    fi
+    printf 'LINE5=%s 累计清 %s ｜ 压 %s ｜ 让路 %s\n' "▸" "$(cat "$STATE/cnt_kill" 2>/dev/null || echo 0)" "$(cat "$STATE/cnt_press" 2>/dev/null || echo 0)" "$(cat "$STATE/cnt_skip" 2>/dev/null || echo 0)"
+  } > "$NOTIFY_STATE" 2>/dev/null
+}
+
+# 独立的通知循环：只读快照，发通知
+notify_loop() {
+  while :; do
+    if [ -f "$NOTIFY_STATE" ]; then
+      _title=""
+      _l1=""; _l2=""; _l3=""; _l4=""; _l5=""
+      while IFS= read -r _ln; do
+        case "$_ln" in
+          TITLE=*) _title=${_ln#TITLE=} ;;
+          LINE1=*) _l1=${_ln#LINE1=} ;;
+          LINE2=*) _l2=${_ln#LINE2=} ;;
+          LINE3=*) _l3=${_ln#LINE3=} ;;
+          LINE4=*) _l4=${_ln#LINE4=} ;;
+          LINE5=*) _l5=${_ln#LINE5=} ;;
+        esac
+      done < "$NOTIFY_STATE"
+
+      # 心跳检查：主循环超过 3 分钟没更新就告警
+      _age=$(( $(date +%s 2>/dev/null) - $(stat -c %Y "$NOTIFY_STATE" 2>/dev/null || echo 0) ))
+      if [ "$_age" -gt 180 ] 2>/dev/null; then
+        _title="压制器 · 失联 ${_age}s"
+      fi
+
+      [ -z "$_title" ] && _title="压制器 · 运行中"
+      # 五行完整内容。bigtext 展开后能看全，折叠时标题也带核心数。
+      cmd notification post -S bigtext -t "$_title" "$NOTIFY_TAG" "$_l1
+$_l2
+$_l3
+$_l4
+$_l5" >/dev/null 2>&1
+    fi
+    sleep "$NOTIFY_EVERY"
+  done
+}
+
+start_notify() {
+  ( notify_loop ) >/dev/null 2>&1 &
+  NOTIFY_PID=$!
+  log "状态通知已启动（每 ${NOTIFY_EVERY}s 刷新）"
+}
+
+# ============================================================
+# 兼容性端口：命令文件（不依赖 nc / FIFO）
+# ============================================================
+# f2fs + SELinux 下 shell 用户建不了 FIFO，nc 双向管道也接不住回复。
+# 改成最稳的方式：写文件即执行。
+#
+# 任何能写文件的终端都能用：
+#   echo "add com.example.app" > /data/local/tmp/.dsh_v31/ctl_cmd
+#   cat /data/local/tmp/.dsh_v31/ctl_result
+#
+# 支持的指令：
+#   ping                      → pong
+#   list                      列出当前白名单
+#   add <包名>                加入白名单（立刻生效，落盘）
+#   del <包名>                移出白名单
+#   status                    内存 / swap / 轮次 / 黑名单数
+#
+# 主循环每轮开头处理一次，30 秒内必然生效。
+# 如果本机有 nc，还会额外开一个 127.0.0.1:$CTLPORT 的薄壳，
+# 连上来写一行，壳子帮你落到 ctl_cmd 并等结果回传。
+CTLPORT=${DSH_CTL_PORT:-45999}
+USER_KEEP=$STATE/user_keep.txt
+CTL_CMD=$STATE/ctl_cmd
+CTL_RESULT=$STATE/ctl_result
+
+# 载入用户白名单
+if [ -s "$USER_KEEP" ]; then
+  _uc=0
+  while IFS= read -r _ln; do
+    [ -z "$_ln" ] && continue
+    case "$_ln" in \#*) continue ;; esac
+    in_list "$_ln" "$NEVER" && continue
+    NEVER="$NEVER
+$_ln"
+    _uc=$((_uc + 1))
+  done < "$USER_KEEP"
+  log "载入用户白名单 $_uc 条"
+fi
+
+# 处理一条控制指令，结果写到 CTL_RESULT
+ctl_exec() {
+  _line=$1
+  _cmd=${_line%% *}
+  _arg=${_line#* }
+  [ "$_cmd" = "$_line" ] && _arg=""
+  _out=""
+
+  case "$_cmd" in
+    ping)
+      _out="pong"
+      ;;
+    list)
+      _out="--- 当前白名单 ---
+$NEVER"
+      ;;
+    add)
+      if [ -z "$_arg" ]; then
+        _out="err 用法: add <包名>"
+      else
+        case "$_arg" in
+          *[!A-Za-z0-9._]*)
+            _out="err 包名不合法" ;;
+          *)
+            if in_list "$_arg" "$NEVER"; then
+              _out="ok 已在白名单: $_arg"
+            else
+              NEVER="$NEVER
+$_arg"
+              printf '%s\n' "$_arg" >> "$USER_KEEP" 2>/dev/null
+              log "白名单新增：$_arg"
+              _out="ok 已加入: $_arg"
+            fi
+            ;;
+        esac
+      fi
+      ;;
+    del)
+      if [ -z "$_arg" ]; then
+        _out="err 用法: del <包名>"
+      else
+        _new=""
+        while IFS= read -r _x; do
+          [ -z "$_x" ] && continue
+          [ "$_x" = "$_arg" ] && continue
+          _new="$_new$_x
+"
+        done <<KEEPLIST
+$NEVER
+KEEPLIST
+        NEVER=$_new
+        if [ -f "$USER_KEEP" ]; then
+          grep -vxF "$_arg" "$USER_KEEP" > "$USER_KEEP.tmp" 2>/dev/null
+          mv -f "$USER_KEEP.tmp" "$USER_KEEP" 2>/dev/null
+        fi
+        # v31 修：del 也要从黑名单里摘掉。否则 handle 开头 in_dead 仍然
+        # return，用户以为删了白名单就能管了，实际还是不动。
+        if in_dead "$_arg"; then
+          _nd=""
+          while IFS= read -r _x; do
+            [ -z "$_x" ] && continue
+            [ "$_x" = "$_arg" ] && continue
+            _nd="$_nd$_x
+"
+          done <<DEADLIST
+$DEAD_PKGS
+DEADLIST
+          DEAD_PKGS=$_nd
+          log "黑名单同步移除：$_arg"
+        fi
+        log "白名单移除：$_arg"
+        _out="ok 已移除: $_arg（黑名单也清了）"
+      fi
+      ;;
+    status)
+      _out="pid=$_mypid round=$ROUND mem=${MEM:-?}% swap=${SW:-?}%
+fg=${FG:-?} playing=[$PLAYING] channel=$CHANNEL dead=$(printf '%s' "$DEAD_PKGS" | grep -c .)"
+      ;;
+    "")
+      return 0
+      ;;
+    *)
+      _out="err 未知命令: $_cmd（可用 ping/list/add/del/status）"
+      ;;
+  esac
+
+  printf '%s\n' "$_out" > "$CTL_RESULT" 2>/dev/null
+  log "控制指令：$_line → $(printf '%s' "$_out" | head -1)"
+  return 0
+}
+
+# 主循环每轮调一次：有 ctl_cmd 就吃掉
+ctl_poll() {
+  [ -f "$CTL_CMD" ] || return 0
+
+  # v31 修：head -1 可能读到写一半的行（echo 刚写完前半截）。
+  # 要求文件必须以换行结尾才认，否则这一轮跳过、下一轮再来。
+  # 加个大小上限防止有人往里灌一堆垃圾。
+  _sz=$(wc -c < "$CTL_CMD" 2>/dev/null)
+  is_num "$_sz" || { rm -f "$CTL_CMD" 2>/dev/null; return 0; }
+  if [ "$_sz" -gt 512 ]; then
+    rm -f "$CTL_CMD" 2>/dev/null
+    printf '%s\n' "err 命令过长已丢弃" > "$CTL_RESULT" 2>/dev/null
+    return 0
+  fi
+
+  # 最后一个是换行才算写完
+  _lastch=$(tail -c 1 "$CTL_CMD" 2>/dev/null | od -An -c 2>/dev/null | tr -d ' \n')
+  case "$_lastch" in
+    '\n'|'') : ;;
+    *) return 0 ;;   # 还没写完，下轮再说
+  esac
+
+  _cmdline=$(head -1 "$CTL_CMD" 2>/dev/null | tr -d '\r')
+  rm -f "$CTL_CMD" 2>/dev/null
+  [ -z "$_cmdline" ] && return 0
+  ctl_exec "$_cmdline"
+}
+
+# 控制方式：命令文件。不用 nc、不用 FIFO，f2fs + SELinux 下也能用。
+# 用法：echo "add com.xxx" > /data/local/tmp/.dsh_v31/ctl_cmd
+#       cat /data/local/tmp/.dsh_v31/ctl_result
+start_ctl() {
+  : > "$CTL_CMD.ready" 2>/dev/null
+  rm -f "$CTL_CMD" "$CTL_RESULT" 2>/dev/null
+  log "控制命令文件：$CTL_CMD（写一行命令即可执行，结果在 ctl_result）"
+  return 0
+}
+
+# ============================================================
+# 启动
+# ============================================================
+LOCKF=$STATE/running.lock
+
+# 判断某个 pid 是不是"活着且确实在跑本脚本"。
+# v31.2 修：以前只看 /proc/<pid> 存不存在。PID 会被系统复用，
+# 而且锁里存的号一旦和真实进程错位，后来者就会以为没人跑、
+# 抢锁成功，结果同一份脚本被拉起了好几份，互相抢 CPU、互相 force-stop。
+# 现在必须命令行对得上才算数。
+pid_is_runner() {
+  _pid=$1
+  is_num "$_pid" || return 1
+  [ -d "/proc/$_pid" ] || return 1
+  _st=$(awk '{print $3}' "/proc/$_pid/stat" 2>/dev/null)
+  case "$_st" in Z|X|"") return 1 ;; esac
+  _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null)
+  case "$_cmd" in
+    *v31_main.sh*) return 0 ;;
+  esac
+  return 1
+}
+
+if [ -f "$LOCKF" ]; then
+  _old=$(tr -d '\r\n' < "$LOCKF" 2>/dev/null)
+  if pid_is_runner "$_old"; then
+    echo "已有实例 pid=$_old 在跑，本次不启动" >&2
+    exit 0
+  fi
+  # 锁里是个死号 / 号对了但进程不是本脚本 → 陈旧锁，清掉
+  echo "清理陈旧锁（pid=$_old 已不存在或不是本脚本）" >&2
+  rm -f "$LOCKF" 2>/dev/null
+fi
+if ! ( set -C; : > "$LOCKF" ) 2>/dev/null; then
+  echo "抢锁失败" >&2
+  exit 0
+fi
+# v31.2 修（真 bug）：原来用 `awk ... /proc/self/status` 取 pid。
+# 但那是在 $( ) 子 shell 里执行，/proc/self 指向的是 awk 自己，
+# 拿回来的号是个早就退出的临时进程 —— 锁文件里存了个假号。
+# 后果：pid_is_runner 永远判"没在跑"，同一份脚本被拉起多份互相打架。
+# 直接用 $$，这才是本 shell 的真身份。
+_mypid=$$
+is_num "$_mypid" || _mypid=0
+printf '%s' "$_mypid" > "$LOCKF" 2>/dev/null
+
+# 退出时只删自己的锁。子进程 trap 链上可能重复触发，
+# 不加这道判断会出现"前一个退出把后一个的锁删了"。
+release_lock() {
+  _l=$(tr -d '\r\n' < "$LOCKF" 2>/dev/null)
+  [ "$_l" = "$_mypid" ] && rm -f "$LOCKF" 2>/dev/null
+}
+
+on_signal() {
+  log "收到终止信号，退出"
+  [ -n "${NOTIFY_PID:-}" ] && kill "$NOTIFY_PID" 2>/dev/null
+  cmd notification post -t "压制器 · 已停止" "$NOTIFY_TAG" "脚本已退出" >/dev/null 2>&1
+  release_lock
+  exit 130
+}
+on_exit() {
+  [ -n "${NOTIFY_PID:-}" ] && kill "$NOTIFY_PID" 2>/dev/null
+  release_lock
+}
+trap 'on_signal' INT TERM HUP
+trap 'on_exit' EXIT
+
+log "=========== $VERSION 启动 pid=$_mypid ==========="
+
+setup_channel
+case "$CHANNEL" in
+  root) log "执行通道：root（$ROOT_CMD）" ;;
+  adb)  log "执行通道：ADB（$SERIAL）" ;;
+  *)    log "执行通道：本地（受限）" ;;
+esac
+
+# 可选包并入 NEVER
+for _o in $OPTIONAL_KEEP; do
+  if x pm list packages "$_o" 2>/dev/null | grep -q "package:$_o"; then
+    NEVER="$NEVER
+$_o"
+  else
+    log "可选包 $_o 未安装"
+  fi
+done
+
+# 用户自定义的永不动包
+# 不查是否安装：用户自己写的，装没装都该保护。
+_extran=0
+for _o in $EXTRA_KEEP; do
+  is_unit "$_o" || continue
+  case "$NEVER" in
+    *"$_o"*) continue ;;
+  esac
+  NEVER="$NEVER
+$_o"
+  _extran=$((_extran + 1))
+done
+[ "$_extran" -gt 0 ] && log "自定义永不动包：$_extran 个"
+
+# uid 表 + 核心保护硬校验
+x pm list packages -U 2>/dev/null | awk '
+  /^package:/ {
+    l = $0; sub(/^package:/, "", l)
+    p = l; sub(/ .*$/, "", p)
+    u = l; sub(/^.*uid:/, "", u); sub(/,.*$/, "", u); sub(/[^0-9].*$/, "", u)
+    if (p != "" && u != "") print p, u
+  }' > "$S_UID" 2>/dev/null
+
+if [ ! -s "$S_UID" ]; then
+  log "致命：包表取不到，拒绝启动"
+  exit 4
+fi
+for _m in com.android.systemui com.android.phone; do
+  _mu=$(uid_of "$_m")
+  if ! is_num "$_mu"; then
+    log "致命：核心保护包 $_m 无 uid，拒绝启动"
+    exit 5
+  fi
+done
+log "核心保护校验通过（$(wc -l < "$S_UID") 个包）"
+
+# v31：建受保护 uid 集合，handle 用它拦同名 uid
+build_protected_uids
+
+# 拉起控制入口
+start_ctl
+
+# 拉起状态通知
+start_notify
+
+# ============================================================
+# 主循环
+# ============================================================
+MEM_HIT=0
+SWAP_HIT=0
+LAST_ACTION=0
+IN_GAME=0
+GAME_START=0
+LAST_ALARM=0
+LAST_UID=0
+ROUND=0
+
+STALL_COUNT=0
+
+while :; do
+  NOW=$(date +%s 2>/dev/null)
+  is_num "$NOW" || { sleep 5; continue; }
+  ROUND=$((ROUND + 1))
+  ROUND_START=$NOW
+
+  channel_ok || { sleep 15; continue; }
+
+  # ---------- 处理控制指令（每轮一次） ----------
+  ctl_poll
+
+  # ---------- 采样：每项一轮一次 ----------
+  capture "$S_ACT" dumpsys activity activities || log "警告 activity 空"
+  capture "$S_SVC" dumpsys activity services  || log "警告 services 空"
+  capture "$S_AUD" dumpsys audio            || log "警告 audio 空"
+  capture "$S_MED" dumpsys media_session    || log "警告 media 空"
+  capture "$S_USE" dumpsys usagestats -a    || log "警告 usagestats 空"
+  capture "$S_MEM" cat /proc/meminfo        || log "警告 meminfo 空"
+  capture "$S_PS"  ps -A -o UID,STAT,NAME   || log "警告 ps 空"
+
+  # 闹钟表变化慢，定期采
+  if [ $((NOW - LAST_ALARM)) -ge "$ALARM_TTL" ] || [ ! -s "$S_ALM" ]; then
+    capture "$S_ALM" dumpsys alarm || log "警告 alarm 空"
+    LAST_ALARM=$NOW
+  fi
+
+  # uid 表定期刷
+  if [ $((NOW - LAST_UID)) -ge "$UID_TTL" ] || [ ! -s "$S_UID" ]; then
+    x pm list packages -U 2>/dev/null | awk '
+      /^package:/ {
+        l = $0; sub(/^package:/, "", l)
+        p = l; sub(/ .*$/, "", p)
+        u = l; sub(/^.*uid:/, "", u); sub(/,.*$/, "", u); sub(/[^0-9].*$/, "", u)
+        if (p != "" && u != "") print p, u
+      }' > "$S_UID.tmp" 2>/dev/null
+    [ -s "$S_UID.tmp" ] && mv -f "$S_UID.tmp" "$S_UID" 2>/dev/null
+    LAST_UID=$NOW
+  fi
+
+  [ -s "$S_ACT" ] || { log "ERROR activity 取不到，本轮跳过"; sleep "$INTERVAL"; continue; }
+
+  # ---------- 解析：全本地 ----------
+  FG=$(parse_foreground)
+  VIS=$(parse_visible)
+  FGSVC=$(parse_fgsvc)
+  PLAYING=$(parse_playing)
+  FOCUS=$(parse_focus)
+  ALARMS=$(parse_alarms)
+  build_last_use
+
+  MEM=$(parse_mem); is_num "$MEM" || MEM=0
+  SW=$(parse_swap); is_num "$SW" || SW=0
+
+  # ---------- 游戏让路（限时 + 退出补压）----------
+  if in_list "$FG" "$GAMES"; then
+    if [ "$IN_GAME" != "1" ]; then
+      IN_GAME=1
+      GAME_START=$NOW
+      log "游戏在前台（$(pkg_cn "$FG")），暂停清理（最长 ${GAME_MAX} 分钟）"
+    fi
+    # v31.2：让路也刷快照，否则通知层会误报「失联」
+    _played=$((NOW - GAME_START))
+
+    if [ "$_played" -lt $((GAME_MAX * 60)) ]; then
+      # 限时内：完全不动，只刷快照
+      notify_publish "压制器 · 游戏中让路"
+      sleep "$GAME_INTERVAL"
+      continue
+    fi
+
+    # 超过限时：游戏还开着，但只清系统非必要进程，绝不碰游戏和第三方
+    if [ $((NOW - LAST_ACTION)) -ge "$COOLDOWN" ]; then
+      log "游戏已持续 $((_played / 60)) 分钟，超限 → 只做系统侧轻清理"
+      _n=0
+      for _p in $SYS_JUNK; do
+        is_unit "$_p" || continue
+        if ! protected "$_p"; then continue; fi
+        _u=$(uid_of "$_p")
+        is_num "$_u" || continue
+        [ "$(proc_count "$_u")" = "0" ] && continue
+        handle "$_p"
+        _n=$((_n + 1))
+        [ "$_n" -ge 4 ] && break
+      done
+      LAST_ACTION=$NOW
+      log "游戏超限轻清理完成：动了 $_n 个系统包（游戏本身未受影响）"
+    fi
+
+    notify_publish "压制器 · 游戏中（超限轻清理）"
+    sleep "$GAME_INTERVAL"
+    continue
+  fi
+  if [ "$IN_GAME" = "1" ]; then
+    IN_GAME=0
+    # v31.2：退出游戏立刻补一轮压制，不等下一轮
+    log "离开游戏，立刻补一轮清理"
+    _n=0
+    for _p in $TARGETS; do
+      is_unit "$_p" || continue
+      # 刚退出游戏可能还有短暂残留前台/焦点，这里用非链路保护判定
+      if ! protected_soft "$_p"; then
+        log "$(pkg_cn "$_p")：不动（$PROT_WHY）"
+        continue
+      fi
+      _u=$(uid_of "$_p")
+      is_num "$_u" || continue
+      [ "$(proc_count "$_u")" = "0" ] && continue
+      handle "$_p"
+      _n=$((_n + 1))
+      [ "$_n" -ge 6 ] && break
+    done
+    LAST_ACTION=$NOW
+    log "退出补压完成：动了 $_n 个目标"
+  fi
+
+  # ---------- 压力计数 ----------
+  if [ "$MEM" -ge "$MEM_HIGH" ]; then MEM_HIT=$((MEM_HIT + 1)); else MEM_HIT=0; fi
+  if [ "$SW" -ge "$SWAP_HIGH" ]; then SWAP_HIT=$((SWAP_HIT + 1)); else SWAP_HIT=0; fi
+
+  PRESSURE=0
+  [ "$MEM_HIT" -ge "$SUSTAIN" ] && PRESSURE=1
+  [ "$SWAP_HIT" -ge "$SUSTAIN" ] && PRESSURE=1
+
+  if [ $((ROUND % 5)) -eq 1 ] || [ "$PRESSURE" = "1" ]; then
+    log "内存 ${MEM}% swap ${SW}% 前台=$(pkg_cn "$FG") 压力=$PRESSURE"
+  fi
+
+  # 刷新通知快照（每轮都刷，通知循环自己控制发送频率）
+  if [ "$IN_GAME" = "1" ]; then
+    notify_publish "压制器 · 游戏中让路"
+  elif [ "$PRESSURE" = "1" ]; then
+    notify_publish "压制器 · 内存吃紧"
+  else
+    notify_publish "压制器 · 正常"
+  fi
+
+  # ---------- 常规压制：目标应用 ----------
+  for _p in $TARGETS; do
+    [ -z "$_p" ] && continue
+    if ! protected "$_p"; then
+      cnt_inc skip
+      push_bread "$(date '+%H:%M') $(pkg_cn "$_p") 不动（$PROT_WHY）"
+      log "$(pkg_cn "$_p")：不动（$PROT_WHY）"
+      continue
+    fi
+    _u=$(uid_of "$_p")
+    is_num "$_u" || continue
+    [ "$(proc_count "$_u")" = "0" ] && continue
+    handle "$_p"
+  done
+
+  # ---------- 压力清理 ----------
+  if [ "$PRESSURE" = "1" ] && [ $((NOW - LAST_ACTION)) -ge "$COOLDOWN" ]; then
+    SH=0; MH=0
+    [ "$SWAP_HIT" -ge "$SUSTAIN" ] && SH=1
+    [ "$MEM_HIT" -ge "$SUSTAIN" ] && MH=1
+
+    if [ "$SH" = "1" ] && [ "$MH" = "1" ]; then
+      ORDER="$SYS_JUNK $TARGETS"
+      log "swap+内存双高（${SW}% / ${MEM}%）→ 先系统后第三方"
+    elif [ "$SH" = "1" ]; then
+      ORDER="$SYS_JUNK"
+      log "swap 高（${SW}%）→ 只清系统非必要"
+    else
+      ORDER="$TARGETS"
+      log "内存高（${MEM}%）→ 只清第三方"
+    fi
+
+    _n=0
+    for _p in $ORDER; do
+      [ -z "$_p" ] && continue
+      if ! protected "$_p"; then continue; fi
+      _u=$(uid_of "$_p")
+      is_num "$_u" || continue
+      [ "$(proc_count "$_u")" = "0" ] && continue
+      handle "$_p"
+      _n=$((_n + 1))
+      [ "$_n" -ge 6 ] && break
+    done
+
+    LAST_ACTION=$NOW
+    capture "$S_MEM" cat /proc/meminfo
+    MEM=$(parse_mem); SW=$(parse_swap)
+    is_num "$MEM" || MEM=0
+    is_num "$SW" || SW=0
+    log "清理后：内存 ${MEM}% swap ${SW}%"
+    MEM_HIT=0; SWAP_HIT=0
+  fi
+
+  if [ $((ROUND % 20)) -eq 0 ]; then
+    log_trim
+  fi
+
+  # ---------- 卡顿兜底 ----------
+  # 不管手机什么状态，连续卡 3 次就必须退出。
+  # 卡住的脚本比没脚本更糟：它会占着锁、抢 CPU、还不干活。
+  _round_end=$(date +%s 2>/dev/null)
+  if is_num "$_round_end" && is_num "$ROUND_START"; then
+    _cost=$((_round_end - ROUND_START))
+    if [ "$_cost" -gt "$ROUND_LIMIT" ]; then
+      STALL_COUNT=$((STALL_COUNT + 1))
+      log "本轮耗时 ${_cost}s 超过 ${ROUND_LIMIT}s，连续卡顿 $STALL_COUNT/$STALL_MAX"
+      if [ "$STALL_COUNT" -ge "$STALL_MAX" ]; then
+        log "连续卡顿 $STALL_MAX 次，强制退出（不等待、不重试）"
+        rm -f "$LOCKF" 2>/dev/null
+        exit 1
+      fi
+    else
+      [ "$STALL_COUNT" -gt 0 ] && log "本轮恢复正常耗时 ${_cost}s，卡顿计数清零"
+      STALL_COUNT=0
+    fi
+  fi
+
+  sleep "$INTERVAL"
+done
