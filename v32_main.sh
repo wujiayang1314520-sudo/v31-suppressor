@@ -1164,10 +1164,26 @@ release_lock() {
   [ "$_l" = "$_mypid" ] && rm -f "$LOCKF" 2>/dev/null
 }
 
+# 退出警示：不管怎么退的，都必须有一个红点通知摆在通知栏上。
+# 为什么放在 trap 里而不是只在主循环里：
+# 卡顿和空回是主动退出，走 exit_announce；但收到 kill、被系统回收、
+# 或者别的地方意外 exit，走的是 trap。那几种情况更该提醒，
+# 因为用户根本没预期它会没了。
+warn_quit() {
+  _w=$1
+  cmd notification post -S bigtext -t "🔴 脚本已退出" "${NOTIFY_TAG}_exit" \
+    "🔴 尽快排查问题 🔴
+
+▸ 退出方式：$_w
+▸ 第 ${ROUND:-0} 轮 ｜ 通道 ${CHANNEL:-?}
+▸ 自动清理已停，后台可能重新堆积
+▸ 重新启动即可恢复" >/dev/null 2>&1
+}
+
 on_signal() {
   log "收到终止信号，退出"
   [ -n "${NOTIFY_PID:-}" ] && kill "$NOTIFY_PID" 2>/dev/null
-  cmd notification post -t "压制器 · 已停止" "$NOTIFY_TAG" "脚本已退出" >/dev/null 2>&1
+  warn_quit "收到终止信号"
   release_lock
   exit 130
 }
@@ -1273,9 +1289,11 @@ exit_announce() {
 ▸ 内存 ${MEM:-?}%  swap ${SW:-?}%
 ▸ 命令：重新启动即可恢复" >/dev/null 2>&1
 
-  # 给用户一个明确的视觉提醒
-  cmd notification post -t "压制器已退出" "${NOTIFY_TAG}_exit" \
-    "连续 $_why 达到上限，脚本已停止。重新启动即可恢复。" >/dev/null 2>&1
+  # 红点 + 大字提醒。为什么用 🔴 而不是真红色：
+  # cmd notification post 的通道被系统钉成 shell_cmd，-I 指定图标不生效，
+  # ANSI 转义也只当普通字符显示（两样都实测过，都不行）。
+  # emoji 是唯一能在通知栏里稳定呈现"红色"的手段。
+  warn_quit "$_why 连续超限"
 
   log "已推送停止通知，退出"
   rm -f "$LOCKF" 2>/dev/null
