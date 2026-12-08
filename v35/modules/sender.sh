@@ -23,13 +23,11 @@ DIR=$(dirname "$0" 2>/dev/null)
 LIB=$DIR/../lib
 [ -d "$LIB" ] || LIB=$DIR
 . "$LIB/common.sh"
-. "$LIB/auth.sh"
 
 INTERVAL=${INTERVAL:-2}
 TAG=${TAG:-dsh_v35}
 ROUND_F=$WORK/round
 
-auth_submit sender >/dev/null 2>&1
 
 # ---------- 包名翻译成中文 ----------
 # 系统接口拿不到应用显示名（没有 aapt，dumpsys 里也没有 label 字段），
@@ -153,7 +151,12 @@ pack() {
   _round=$(cat "$ROUND_F" 2>/dev/null || echo 0)
   is_num "$_round" || _round=0
   _done=$(getfield "$WORK/press.txt" DONE 60)
-  _l3="▸ 第 ${_round} 轮 ｜ 本轮压 ${_done:-0} 个 ｜ 通道 adb"
+  _game=$(getfield "$WORK/press.txt" GAME 60)
+  if [ "$_game" = "1" ]; then
+    _l3="▸ 第 ${_round} 轮 ｜ 游戏中让路 ｜ 通道 adb"
+  else
+    _l3="▸ 第 ${_round} 轮 ｜ 本轮压 ${_done:-0} 个 ｜ 通道 adb"
+  fi
 
   # ---- 守护 ----
   _gt=$(getfield "$WORK/memguard.txt" TIER 30)
@@ -180,6 +183,8 @@ pack() {
   _hot=$(getfield "$WORK/tempscript.txt" HOT 20)
   if [ "$_hot" = "1" ]; then
     _title="压制器 · 过热让路"
+  elif [ "$_game" = "1" ]; then
+    _title="压制器 · 游戏中让路"
   elif [ "${_gt:-0}" -ge 2 ] 2>/dev/null; then
     _title="压制器 · 内存吃紧"
   else

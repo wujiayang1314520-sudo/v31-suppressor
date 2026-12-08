@@ -5,7 +5,6 @@
 # 唯一会真正动别家应用的地方。所以保护层最多。
 #
 # 执行前的五道检查，任何一道不过就不动手：
-#   1. 令牌交了没有（交给中转站，这台脚本自己验）
 #   2. 保护名单齐不齐（uidmap + protected_uids）
 #   3. 这个应用在不在保护名单里
 #   4. 是不是前台 / 可见 / 有音频焦点
@@ -20,10 +19,6 @@ DIR=$(dirname "$0" 2>/dev/null)
 LIB=$DIR/../lib
 [ -d "$LIB" ] || LIB=$DIR
 . "$LIB/common.sh"
-. "$LIB/auth.sh"
-
-# 先交令牌
-auth_submit press || { echo "ERR=token" >&2; exit 2; }
 
 # ---------- 永不动名单 ----------
 NEVER="com.android.systemui
@@ -54,10 +49,16 @@ prepare() {
 
   if [ ! -s "$WORK/protected" ]; then
     : > "$WORK/protected.t"
-    for _p in $NEVER; do
-      _u=$(awk -v p="$_p" '$1==p {print $2; exit}' "$WORK/uidmap" 2>/dev/null)
+    # 用 grep 按行尾匹配，不用 awk -v 传包名 ——
+    # 包名里带点，awk 的字符串比较在某些玩具版 awk 上会出错。
+    # grep " 包名$" 更直接，也快。
+    while IFS= read -r _p; do
+      [ -z "$_p" ] && continue
+      _u=$(grep " $_p\$" "$WORK/uidmap" 2>/dev/null | head -1 | awk '{print $1}')
       is_num "$_u" && echo "$_u" >> "$WORK/protected.t"
-    done
+    done << NEVEREOF
+$NEVER
+NEVEREOF
     sort -u "$WORK/protected.t" -o "$WORK/protected.t" 2>/dev/null
     mv -f "$WORK/protected.t" "$WORK/protected" 2>/dev/null
   fi
@@ -132,6 +133,72 @@ if [ -z "$FG" ]; then
   exit 5
 fi
 
+# ---------- 游戏让路 ----------
+# 游戏在前台时整轮不压。
+#
+# 为什么：游戏对后台敏感度最高。清理动作本身（force-stop、
+# 改待机桶）会占 CPU 和 IO，帧率立刻掉。
+# 而且游戏往往自己就管内存，我们再插一脚只会打架。
+#
+# 怎么识别：包名按常见游戏命名规律匹配。
+# 不追求全覆盖 —— 漏判的顶多是多压了一轮，误判才是问题。
+_in_game=0
+case "$FG" in
+  com.tencent.tmgp.*|com.tencent.tmgp) _in_game=1 ;;
+  com.netease.*|com.miHoYo.*|com.hypergryph.*) _in_game=1 ;;
+  com.mojang.*|com.roblox.*|com.supercell.*) _in_game=1 ;;
+  com.ea.*|com.gameloft.*|com.epicgames.*) _in_game=1 ;;
+  *.game|*.game.*|*games*|*Game*) _in_game=1 ;;
+esac
+
+if [ "$_in_game" = "1" ]; then
+  {
+    echo "OK=1"
+    echo "STAMP=$(date +%s 2>/dev/null)"
+    echo "DONE=0"
+    echo "GAME=1"
+    echo "TARGETS="
+  } | write_state "$WORK/press.txt"
+  exit 0
+fi
+
+# ---------- 读内存守护的档位 ----------
+# 这是关键：档位该由 memguard 定，不该由 press 自己算。
+# 原来 press 完全不管档位，只要待机桶在 30-44 这段就压，
+# 一次能压好几个，跟内存紧不紧没关系 —— 那台决策引擎等于白跑。
+#
+# 现在 press 只认 memguard 给出的 TIER：
+#   0 档 → 一个都不压
+#   1 档 → 最多 2 个
+#   2 档 → 最多 5 个
+#   3 档 → 不限
+_mg=$WORK/memguard.txt
+TIER=0
+if [ -s "$_mg" ]; then
+  TIER=$(read_state "$_mg" TIER)
+  case "$TIER" in ''|*[!0-9]*) TIER=0 ;; esac
+fi
+
+case "$TIER" in
+  0) _limit=0 ;;
+  1) _limit=2 ;;
+  2) _limit=5 ;;
+  3) _limit=99 ;;
+  *) _limit=0 ;;
+esac
+
+if [ "$_limit" -eq 0 ]; then
+  {
+    echo "OK=1"
+    echo "STAMP=$_now"
+    echo "DONE=0"
+    echo "GAME=0"
+    echo "TIER=0"
+    echo "TARGETS="
+  } | write_state "$WORK/press.txt"
+  exit 0
+fi
+
 _done=0
 _log=""
 
@@ -160,12 +227,14 @@ for _p in $(echo "$_apk" | tr ',' ' '); do
   press_one "$_p"
   _done=$((_done + 1))
   _log="$_log$_p "
-  [ "$_done" -ge 3 ] && break
+  [ "$_done" -ge "$_limit" ] && break
 done
 
 {
   echo "OK=1"
   echo "STAMP=$_now"
   echo "DONE=$_done"
+  echo "GAME=0"
+  echo "TIER=$TIER"
   echo "TARGETS=$_log"
 } | write_state "$WORK/press.txt"

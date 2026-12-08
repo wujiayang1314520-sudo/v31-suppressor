@@ -16,13 +16,8 @@ DIR=$(dirname "$0" 2>/dev/null)
 LIB=$DIR/../lib
 [ -d "$LIB" ] || LIB=$DIR
 . "$LIB/common.sh"
-. "$LIB/auth.sh"
 
 OUT=$WORK/mem.txt
-module=auth_submit
-
-# 先交令牌
-auth_submit mem || { echo "ERR=token" >&2; exit 2; }
 
 _now=$(date +%s 2>/dev/null)
 _mi=$(cat /proc/meminfo 2>/dev/null)

@@ -21,9 +21,7 @@ DIR=$(dirname "$0" 2>/dev/null)
 LIB=$DIR/../lib
 [ -d "$LIB" ] || LIB=$DIR
 . "$LIB/common.sh"
-. "$LIB/auth.sh"
 
-auth_submit apps || { echo "ERR=token" >&2; exit 2; }
 
 _now=$(date +%s 2>/dev/null)
 
@@ -50,6 +48,14 @@ fi
 # 存一份 uid 表给别处用
 printf '%s\n' "$_pkgs" > "$WORK/uidmap" 2>/dev/null
 
+# 建"uid → 包名"的反查表，用一次 awk 做完。
+#
+# 原来每个 uid 都要跑一次 awk 遍历整张包表（466 行），
+# 十几个应用就是十几次全表扫描。5 秒一次地跑，
+# 纯属把 CPU 烧在重复劳动上。
+# 现在一次 awk 直接输出 "uid pkg"，后面全部 grep 查表。
+awk '$1 != "" && $2 != "" { print $1, $2 }' "$WORK/uidmap" > "$WORK/uid2pkg" 2>/dev/null
+
 # ---------- 运行中的应用 ----------
 # 只取 uid >= 10000 的用户应用，系统件另算
 _running_uid=$(printf '%s\n' "$_ps" | awk '
@@ -58,7 +64,7 @@ _running_uid=$(printf '%s\n' "$_ps" | awk '
 _apk=""
 _n=0
 for _u in $_running_uid; do
-  _pn=$(printf '%s\n' "$_pkgs" | awk -v u="$_u" '$1==u {print $2; exit}')
+  _pn=$(grep "^$_u " "$WORK/uid2pkg" 2>/dev/null | head -1 | awk '{print $2}')
   [ -z "$_pn" ] && continue
   # 系统组件和键盘输入法不进压制名单
   case "$_pn" in
@@ -120,7 +126,7 @@ _sleeping=""
 _sn=0
 for _u in $(printf '%s\n' "$_pkgs" | awk '$1 >= 10000 {print $1}' | sort -u); do
   case " $(echo $_running_uid) " in *" $_u "*) continue ;; esac
-  _pn=$(printf '%s\n' "$_pkgs" | awk -v u="$_u" '$1==u {print $2; exit}')
+  _pn=$(grep "^$_u " "$WORK/uid2pkg" 2>/dev/null | head -1 | awk '{print $2}')
   [ -z "$_pn" ] && continue
   case "$_pn" in
     com.android.*|android|android.*) continue ;;

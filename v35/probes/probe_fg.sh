@@ -14,9 +14,7 @@ DIR=$(dirname "$0" 2>/dev/null)
 LIB=$DIR/../lib
 [ -d "$LIB" ] || LIB=$DIR
 . "$LIB/common.sh"
-. "$LIB/auth.sh"
 
-auth_submit fg >/dev/null 2>&1
 
 _now=$(date +%s 2>/dev/null)
 _act=$(dumpsys activity activities 2>/dev/null)

@@ -17,9 +17,7 @@ DIR=$(dirname "$0" 2>/dev/null)
 LIB=$DIR/../lib
 [ -d "$LIB" ] || LIB=$DIR
 . "$LIB/common.sh"
-. "$LIB/auth.sh"
 
-auth_submit temp || { echo "ERR=token" >&2; exit 2; }
 
 _now=$(date +%s 2>/dev/null)
 _raw=$(dumpsys thermalservice 2>/dev/null \

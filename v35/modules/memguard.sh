@@ -22,9 +22,7 @@ DIR=$(dirname "$0" 2>/dev/null)
 LIB=$DIR/../lib
 [ -d "$LIB" ] || LIB=$DIR
 . "$LIB/common.sh"
-. "$LIB/auth.sh"
 
-auth_submit memguard || { echo "ERR=token" >&2; exit 2; }
 
 # 档位阈值
 T1=${T1:-65}

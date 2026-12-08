@@ -21,7 +21,6 @@ BASE=$DIR/..
 LIB=$BASE/lib
 [ -d "$LIB" ] || LIB=$BASE
 . "$LIB/common.sh"
-. "$LIB/auth.sh"
 
 PROBES=$BASE/probes
 MODULES=$BASE/modules
@@ -48,10 +47,6 @@ launch() {
 }
 
 cmd_start() {
-  # 1. 中转站：先建令牌
-  sh "$BIN/hub.sh" init >/dev/null 2>&1
-  echo "中转站已就绪"
-
   # 2. 探头
   launch 前台探头 "$PROBES/probe_fg.sh"     "$IV_FG"
   launch 温度探头 "$PROBES/probe_temp.sh"   "$IV_TEMP"
@@ -75,12 +70,12 @@ cmd_stop() {
   for _s in probe_fg probe_temp probe_mem probe_apps tempscript memguard press sender; do
     pkill -f "$_s.sh" 2>/dev/null
   done
-  pkill -f 'hub.sh' 2>/dev/null
   echo "已停止"
 }
 
 cmd_status() {
-  sh "$BIN/hub.sh" status
+  echo "运行中的模块："
+  ps -A -o PID,ARGS 2>/dev/null | grep -E 'v35/probes|v35/modules' | grep -v grep | head -10
 }
 
 case "${1:-start}" in
