@@ -212,12 +212,17 @@ SWAP_HIGH=82
 
 # ---------- 温度（v34 新增）----------
 # 过热判据，单位 0.1°C（放大十倍后的整数，shell 没有浮点）。
-# CPU 80.0°C、表面 45.0°C 就算热。这两个值是保守取的：
-# 太高了等于不保护，太低了正常打游戏就一直不清理。
-TEMP_HOT_CPU=800
+# CPU 90.0°C、表面 45.0°C 就算热。CPU 阈值后来从 80 提到 90：
+# 80 度时正常打游戏就一直在让路，等于变相不清理；90 度才是真该停手的线。
+TEMP_HOT_CPU=900
 TEMP_HOT_SKIN=450
 # 过热时本轮完全跳过压制，只保采样。
 TEMP_OK=0
+# v34.1：主循环自己那份温度快照，跟 T_* 分开存，
+# 免得被 temp_loop 每秒改写。见 main_hot() 的说明。
+MAIN_TEMP_OK=0
+MAIN_T_CPU=""; MAIN_T_GPU=""; MAIN_T_BAT=""
+MAIN_T_SKIN=""; MAIN_T_PA=""; MAIN_T_NPU=""
 # 温度轮询间隔（秒）。原来 temp_notify.sh 是 2 秒，这里提到 1 秒，
 # 它只拉一个 thermalservice，开销比主循环那 8 个 dumpsys 小得多。
 TEMP_POLL=1
@@ -509,6 +514,24 @@ temp_hot() {
   case "$_c" in ''|*[!0-9.]*) _c=0 ;; esac
   case "$_s" in ''|*[!0-9.]*) _s=0 ;; esac
   # shell 没有浮点比较，放大 10 倍变整数比
+  _ci=$(echo "$_c" | awk '{printf "%d", $1 * 10}')
+  _si=$(echo "$_s" | awk '{printf "%d", $1 * 10}')
+  [ "$_ci" -ge "$TEMP_HOT_CPU" ] 2>/dev/null && return 0
+  [ "$_si" -ge "$TEMP_HOT_SKIN" ] 2>/dev/null && return 0
+  return 1
+}
+
+# v34.1：主循环专用的过热判定，只认自己那份 MAIN_ 快照。
+# 为什么不能复用 temp_hot：temp_hot 读的是 T_* 全局变量，
+# 而 T_* 会被 temp_loop 每秒改写一次。主循环采样完到判定之间
+# 隔着几十行解析，这个窗口足够 temp_loop 跑好几轮，
+# 结果就是拿别的时间点的温度去决定这一轮要不要动手。
+main_hot() {
+  [ "$MAIN_TEMP_OK" = "1" ] || return 1
+  _c=$(echo "$MAIN_T_CPU" | sed 's/[^0-9.].*//' 2>/dev/null)
+  _s=$(echo "$MAIN_T_SKIN" | sed 's/[^0-9.].*//' 2>/dev/null)
+  case "$_c" in ''|*[!0-9.]*) _c=0 ;; esac
+  case "$_s" in ''|*[!0-9.]*) _s=0 ;; esac
   _ci=$(echo "$_c" | awk '{printf "%d", $1 * 10}')
   _si=$(echo "$_s" | awk '{printf "%d", $1 * 10}')
   [ "$_ci" -ge "$TEMP_HOT_CPU" ] 2>/dev/null && return 0
@@ -1657,7 +1680,21 @@ while :; do
   # v34：温度跟 activity / meminfo 平级，每轮都采。
   # 不算关键项 —— 温度取不到不影响清理判定，只影响"要不要让路"，
   # 所以失败不记进 EMPTY_THIS，免得传感器缺失的机器被误判成通道坏了。
-  sample_temp || log "温度取不到（本轮不做热保护）"
+  #
+  # v34.1 修（真 bug）：采完必须马上把快照拷进 MAIN_ 开头的变量。
+  # 原来主循环和 temp_loop 共用 T_CPU/T_SKIN 这一组全局变量，
+  # 主循环采完之后、执行判定之前，正好可能被 temp_loop 改写一轮，
+  # 于是判的是 A 时刻的数、动的是 B 时刻的状态。
+  # 更糟的是 temp_loop 只在对齐写文件，值新但跟本轮其它采样不同步。
+  # 现在主循环只认自己这份 MAIN_ 快照，过时也认，至少是同一时刻的。
+  if sample_temp; then
+    MAIN_T_CPU="$T_CPU"; MAIN_T_GPU="$T_GPU"; MAIN_T_BAT="$T_BAT"
+    MAIN_T_SKIN="$T_SKIN"; MAIN_T_PA="$T_PA"; MAIN_T_NPU="$T_NPU"
+    MAIN_TEMP_OK=1
+  else
+    log "温度取不到（本轮不做热保护）"
+    MAIN_TEMP_OK=0
+  fi
 
   # 闹钟表变化慢，定期采
   if [ $((NOW - LAST_ALARM)) -ge "$ALARM_TTL" ] || [ ! -s "$S_ALM" ]; then
@@ -1812,9 +1849,9 @@ while :; do
   # 一旦误判就把正常应用拉进黑名单，整个运行期都不再管它。
   # 所以过热时只保采样和温度展示，不动任何应用，等凉下来自然恢复。
   HOT=0
-  if temp_hot; then
+  if main_hot; then
     HOT=1
-    [ $((ROUND % 5)) -eq 1 ] && log "过热（CPU ${T_CPU}° 表面 ${T_SKIN}°），本轮不做压制"
+    [ $((ROUND % 5)) -eq 1 ] && log "过热（CPU ${MAIN_T_CPU}° 表面 ${MAIN_T_SKIN}°），本轮不做压制"
   fi
 
   if [ $((ROUND % 5)) -eq 1 ] || [ "$PRESSURE" = "1" ]; then
