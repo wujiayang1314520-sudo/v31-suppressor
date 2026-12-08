@@ -74,8 +74,53 @@ cmd_stop() {
 }
 
 cmd_status() {
-  echo "运行中的模块："
-  ps -A -o PID,ARGS 2>/dev/null | grep -E 'v35/probes|v35/modules' | grep -v grep | head -10
+  _now=$(date +%s 2>/dev/null)
+  is_num "$_now" || _now=0
+
+  echo "模块       进程  数据"
+
+  # 名字|脚本|数据文件|判定秒数
+  _rows="前台探头|probe_fg.sh|foreground.txt|10
+温度探头|probe_temp.sh|temp.txt|10
+内存探头|probe_mem.sh|mem.txt|15
+应用探头|probe_apps.sh|apps.txt|20
+温度脚本|tempscript.sh|tempscript.txt|15
+内存守护|memguard.sh|memguard.txt|20
+压制脚本|press.sh|press.txt|60
+发送器|sender.sh|.last_body|10"
+
+  echo "$_rows" | while IFS='|' read -r _n _f _d _lim; do
+    [ -n "$_n" ] || continue
+    _pid=""
+    _c=$(ps -A -o PID,ARGS 2>/dev/null | grep -F "$_f" | grep -v grep | head -1)
+    if [ -n "$_c" ]; then
+      _pid=$(echo "$_c" | awk '{print $1}')
+    fi
+    [ -n "$_pid" ] || _pid="--"
+
+    _stamp=""
+    if [ -s "$WORK/$_d" ]; then
+      _stamp=$(read_state "$WORK/$_d" STAMP)
+      # 没有 STAMP 字段的（如 .last_body），退回用文件修改时间
+      is_num "$_stamp" || _stamp=""
+      if [ -z "$_stamp" ]; then
+        _stamp=$(stat -c %Y "$WORK/$_d" 2>/dev/null)
+      fi
+    fi
+    is_num "$_stamp" || _stamp=0
+    if [ "$_stamp" -le 0 ]; then
+      _age_txt="无数据"
+    else
+      _age=$(( _now - _stamp ))
+      if [ "$_age" -lt 0 ]; then _age=0; fi
+      if [ "$_age" -le "$_lim" ]; then
+        _age_txt="${_age}s 前"
+      else
+        _age_txt="${_age}s 前 ⚠"
+      fi
+    fi
+    printf '%-10s %-5s %s\n' "$_n" "$_pid" "$_age_txt"
+  done
 }
 
 case "${1:-start}" in

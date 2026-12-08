@@ -26,8 +26,8 @@ LIB=$DIR/../lib
 # 阈值，单位 °C
 HOT_CPU=${HOT_CPU:-90}
 WARM_CPU=${WARM_CPU:-80}
-HOT_SKIN=${HOT_SKIN:-45}
-WARM_SKIN=${WARM_SKIN:-42}
+HOT_SKIN=${HOT_SKIN:-50}
+WARM_SKIN=${WARM_SKIN:-47}
 MAX_AGE=${MAX_AGE:-20}
 
 _now=$(date +%s 2>/dev/null)
