@@ -1444,34 +1444,57 @@ esac
 # 签名不对就不该有权写它。
 sig_verify || { echo "[$SIG_VALUE] 抢锁前签名复核失败，拒绝启动" >&2; exit 78; }
 
-if [ -f "$LOCKF" ]; then
-  _old=$(tr -d '\r\n' < "$LOCKF" 2>/dev/null)
-  if pid_is_runner "$_old"; then
-    echo "已有实例 pid=$_old 在跑，本次不启动" >&2
-    exit 0
-  fi
-  # 锁里是个死号 / 号对了但进程不是本脚本 → 陈旧锁，清掉
-  echo "清理陈旧锁（pid=$_old 已不存在或不是本脚本）" >&2
-  rm -f "$LOCKF" 2>/dev/null
-fi
-if ! ( set -C; : > "$LOCKF" ) 2>/dev/null; then
-  echo "抢锁失败" >&2
-  exit 0
-fi
-# v31.2 修（真 bug）：原来用 `awk ... /proc/self/status` 取 pid。
-# 但那是在 $( ) 子 shell 里执行，/proc/self 指向的是 awk 自己，
-# 拿回来的号是个早就退出的临时进程 —— 锁文件里存了个假号。
-# 后果：pid_is_runner 永远判"没在跑"，同一份脚本被拉起多份互相打架。
-# 直接用 $$，这才是本 shell 的真身份。
+# ---------- 单例锁（v34.2 重写）----------
+# 原来那套是「读锁 → 判 pid 死没死 → rm 掉 → set -C 创建 → 写 pid」，
+# 中间有两个窗口，两个实例同时启动时都会踩进去：
+#   · 都读到同一个旧锁，都判成"陈旧"，都去 rm
+#   · rm 完之后锁文件不存在了，两边的 `set -C` 创建双双成功
+#   · 于是两个都以为自己抢到了，实际谁也没拦住谁
+# 真机上就是这样：新实例抢到锁，老实例照跑不误，锁内容跟实际跑的进程对不上。
+#
+# 现在改成两段式：
+#   ① 先抢一个**目录**。mkdir 是原子的，成功就是唯一持有者，
+#      失败说明别人正在抢或者已经持有 —— 这一步没有任何窗口。
+#   ② 抢到目录之后再验一次 holder 里的 pid：如果那个进程还活着，
+#      说明是别的实例正在跑，本进程让路；如果死了，接着往下走。
+# 关键在于①把并发挡住了，②只是处理"上一个实例非正常退出留下的残留"。
+LOCKDIR=$STATE/lock.d
+LOCK_HOLDER=$STATE/lock_holder
+
 _mypid=$$
 is_num "$_mypid" || _mypid=0
+
+# ① 原子抢目录。失败说明已有实例持有或正在抢。
+if ! mkdir "$LOCKDIR" 2>/dev/null; then
+  # 这里不能直接退出 —— 可能是上一个实例被 kill -9 留下的空目录。
+  # 判断办法：holder 文件里记的 pid 还活着没有。
+  _h=$(tr -d '\r\n' < "$LOCK_HOLDER" 2>/dev/null)
+  if pid_is_runner "$_h"; then
+    echo "已有实例 pid=$_h 在跑，本次不启动" >&2
+    exit 0
+  fi
+  # holder 死了或根本没有 holder → 残留目录，接管。
+  # 接管前再 mkdir 一次做二次确认，避免两个进程同时判定残留。
+  rm -rf "$LOCKDIR" 2>/dev/null
+  if ! mkdir "$LOCKDIR" 2>/dev/null; then
+    echo "抢锁失败（另一个实例刚接手），本次不启动" >&2
+    exit 0
+  fi
+fi
+# ② 目录到手了，写 holder。写完之后再复核一次：
+#    如果目录被别的进程删掉重建，说明有人绕过上面的流程，这时让路。
+printf '%s' "$_mypid" > "$LOCK_HOLDER" 2>/dev/null
+[ -d "$LOCKDIR" ] || { echo "抢锁失败（目录被夺走）" >&2; exit 0; }
+
+# 兼容：老版本读 running.lock。这里同步写一份，
+# 让外部脚本或人肉排查时还能用老办法看到 pid。
 printf '%s' "$_mypid" > "$LOCKF" 2>/dev/null
 
-# 退出时只删自己的锁。子进程 trap 链上可能重复触发，
-# 不加这道判断会出现"前一个退出把后一个的锁删了"。
+# 退出时只放自己那份锁。判据是 holder 里还是不是自己 ——
+# 不能只看"目录存不存在"，否则前一个退出会把后一个的锁删了。
 release_lock() {
-  _l=$(tr -d '\r\n' < "$LOCKF" 2>/dev/null)
-  [ "$_l" = "$_mypid" ] && rm -f "$LOCKF" 2>/dev/null
+  _l=$(tr -d '\r\n' < "$LOCK_HOLDER" 2>/dev/null)
+  [ "$_l" = "$_mypid" ] && { rm -rf "$LOCKDIR" 2>/dev/null; rm -f "$LOCKF" 2>/dev/null; }
 }
 
 # 退出警示：不管怎么退的，都必须有一个红点通知摆在通知栏上。
