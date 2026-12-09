@@ -210,9 +210,6 @@ LAST_BODY_F=$WORK/.last_body
 
 push() {
   pack
-  _r=$(cat "$ROUND_F" 2>/dev/null || echo 0)
-  is_num "$_r" || _r=0
-  echo $((_r + 1)) > "$ROUND_F" 2>/dev/null
 
   # 内容跟上次一样就不重推。
   # 每 2 秒无条件 post 一次的话，通知栏会一直闪，
@@ -222,6 +219,12 @@ push() {
   if [ "$_sig" = "$_prev" ]; then
     return 0
   fi
+
+  # 轮次只算「真的推出去的那一次」，
+  # 放在这里而不是开头，静置时轮次才不会空涨、变化时又跳一大截。
+  _r=$(cat "$ROUND_F" 2>/dev/null || echo 0)
+  is_num "$_r" || _r=0
+  echo $((_r + 1)) > "$ROUND_F" 2>/dev/null
 
   cmd notification post -S bigtext -t "$_title" "$TAG" "$_body" >/dev/null 2>&1
   printf '%s' "$_sig" > "$LAST_BODY_F" 2>/dev/null

@@ -5,8 +5,9 @@
 # 唯一会真正动别家应用的地方。所以保护层最多。
 #
 # 执行前的五道检查，任何一道不过就不动手：
-#   2. 保护名单齐不齐（uidmap + protected_uids）
-#   3. 这个应用在不在保护名单里
+#   1. 包名长得像包名（挡异常内容）
+#   2. 保护名单齐不齐（uidmap + protected）
+#   3. 这个应用在不在保护名单里（同 uid 也算）
 #   4. 是不是前台 / 可见 / 有音频焦点
 #   5. 待机桶在不在 30-44 这段（低于30不该动，45以上已经压到底）
 #
@@ -77,7 +78,9 @@ press_one() {
     *..*) return 1 ;;
   esac
 
-  _uid=$(awk -v p="$_p" '$1==p {print $2; exit}' "$WORK/uidmap" 2>/dev/null)
+  # uidmap 格式是「uid 包名」：第1列 uid、第2列包名。
+  # 按包名反查 uid，必须比第2列、取第1列。
+  _uid=$(awk -v p="$_p" '$2==p {print $1; exit}' "$WORK/uidmap" 2>/dev/null)
   is_num "$_uid" || return 1
 
   # 与受保护包同 uid 的一律不动
@@ -174,7 +177,11 @@ fi
 #   3 档 → 不限
 _mg=$WORK/memguard.txt
 TIER=0
-if [ -s "$_mg" ]; then
+# memguard 5 秒一轮，超过 15 秒没更新就说明决策引擎停摆了。
+# 这时绝不能沿用文件里残留的 TIER（比如 3），否则会一直惯性压下去。
+if data_stale "$_mg" 15; then
+  TIER=0
+elif [ -s "$_mg" ]; then
   TIER=$(read_state "$_mg" TIER)
   case "$TIER" in ''|*[!0-9]*) TIER=0 ;; esac
 fi

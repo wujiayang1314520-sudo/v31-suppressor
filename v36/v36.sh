@@ -438,11 +438,17 @@ done
 _apk=$(echo "$_apk" | sed 's/,$//')
 
 # ---------- 待机桶 ----------
-# 只查真在跑的应用，不遍历全表（那要几百次远程命令）
+# 只查真在跑的应用，不遍历全表（那要几百次远程命令）。
+#
+# 上限 60：原来卡 25，导致第 26 个开外的应用进不了 BUCKETS，
+# press 只认 BUCKETS 里的 30-44 段，于是那些应用内存爆了也永远压不到 ——
+# 候选集被这一头卡死。60 足够覆盖常见后台规模，
+# 100 上限留给显式扩展：APPS_BUCKET_MAX。
 _bk=""
 _bn=0
+_BKMAX=${APPS_BUCKET_MAX:-60}
 for _pn in $(echo "$_apk" | tr ',' ' '); do
-  [ "$_bn" -ge 25 ] && break
+  [ "$_bn" -ge "$_BKMAX" ] && break
   _b=$(cmd activity get-standby-bucket "$_pn" 2>/dev/null | head -1 | tr -d ' \r')
   is_num "$_b" || continue
   _bk="$_bk$_pn:$_b,"
@@ -754,8 +760,9 @@ save_state
 # 唯一会真正动别家应用的地方。所以保护层最多。
 #
 # 执行前的五道检查，任何一道不过就不动手：
-#   2. 保护名单齐不齐（uidmap + protected_uids）
-#   3. 这个应用在不在保护名单里
+#   1. 包名长得像包名（挡异常内容）
+#   2. 保护名单齐不齐（uidmap + protected）
+#   3. 这个应用在不在保护名单里（同 uid 也算）
 #   4. 是不是前台 / 可见 / 有音频焦点
 #   5. 待机桶在不在 30-44 这段（低于30不该动，45以上已经压到底）
 #
@@ -826,7 +833,9 @@ press_one() {
     *..*) return 1 ;;
   esac
 
-  _uid=$(awk -v p="$_p" '$1==p {print $2; exit}' "$WORK/uidmap" 2>/dev/null)
+  # uidmap 格式是「uid 包名」：第1列 uid、第2列包名。
+  # 按包名反查 uid，必须比第2列、取第1列。
+  _uid=$(awk -v p="$_p" '$2==p {print $1; exit}' "$WORK/uidmap" 2>/dev/null)
   is_num "$_uid" || return 1
 
   # 与受保护包同 uid 的一律不动
@@ -923,7 +932,11 @@ fi
 #   3 档 → 不限
 _mg=$WORK/memguard.txt
 TIER=0
-if [ -s "$_mg" ]; then
+# memguard 5 秒一轮，超过 15 秒没更新就说明决策引擎停摆了。
+# 这时绝不能沿用文件里残留的 TIER（比如 3），否则会一直惯性压下去。
+if data_stale "$_mg" 15; then
+  TIER=0
+elif [ -s "$_mg" ]; then
   TIER=$(read_state "$_mg" TIER)
   case "$TIER" in ''|*[!0-9]*) TIER=0 ;; esac
 fi
@@ -1205,9 +1218,6 @@ LAST_BODY_F=$WORK/.last_body
 
 push() {
   pack
-  _r=$(cat "$ROUND_F" 2>/dev/null || echo 0)
-  is_num "$_r" || _r=0
-  echo $((_r + 1)) > "$ROUND_F" 2>/dev/null
 
   # 内容跟上次一样就不重推。
   # 每 2 秒无条件 post 一次的话，通知栏会一直闪，
@@ -1217,6 +1227,12 @@ push() {
   if [ "$_sig" = "$_prev" ]; then
     return 0
   fi
+
+  # 轮次只算「真的推出去的那一次」，
+  # 放在这里而不是开头，静置时轮次才不会空涨、变化时又跳一大截。
+  _r=$(cat "$ROUND_F" 2>/dev/null || echo 0)
+  is_num "$_r" || _r=0
+  echo $((_r + 1)) > "$ROUND_F" 2>/dev/null
 
   cmd notification post -S bigtext -t "$_title" "$TAG" "$_body" >/dev/null 2>&1
   printf '%s' "$_sig" > "$LAST_BODY_F" 2>/dev/null
@@ -1332,12 +1348,21 @@ cmd_status() {
   echo "$_rows" | while IFS='|' read -r _n _f _d _lim; do
     [ -n "$_n" ] || continue
     _pid=""
-    # 只认「sh -c while :; ... <脚本>」这种外层循环，避开 ps 自身/status 自匹配
+    # 只认「sh -c while :; ... <脚本>」这种外层循环，避开 ps 自身/status 自匹配。
+    # 锚点是 /probes/ 或 /modules/ 这段相对路径，不绑 BASE 目录名 ——
+    # V36_BASE 被覆盖成任意目录名时照样认得出。
     _c=$(ps -A -o PID,ARGS 2>/dev/null \
-         | grep "v36/bin/../" \
-         | grep -F "/$_f'" \
+         | grep "while :" \
+         | grep -E "/(probes|modules|bin)/..?/?$_f['\" ]" \
          | grep -v grep \
          | head -1)
+    if [ -z "$_c" ]; then
+      _c=$(ps -A -o PID,ARGS 2>/dev/null \
+           | grep "while :" \
+           | grep -F "/$_f'" \
+           | grep -v grep \
+           | head -1)
+    fi
     if [ -n "$_c" ]; then
       _pid=$(echo "$_c" | awk '{print $1}')
     fi

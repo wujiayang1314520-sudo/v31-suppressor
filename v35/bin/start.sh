@@ -92,7 +92,21 @@ cmd_status() {
   echo "$_rows" | while IFS='|' read -r _n _f _d _lim; do
     [ -n "$_n" ] || continue
     _pid=""
-    _c=$(ps -A -o PID,ARGS 2>/dev/null | grep -F "$_f" | grep -v grep | head -1)
+    # 只认「sh -c while :; ... <脚本>」这种外层循环，避开 ps 自身/status 自匹配。
+    # 锚点是 /probes/ 或 /modules/ 这段相对路径，不绑 BASE 目录名 ——
+    # V36_BASE 被覆盖成任意目录名时照样认得出。
+    _c=$(ps -A -o PID,ARGS 2>/dev/null \
+         | grep "while :" \
+         | grep -E "/(probes|modules|bin)/..?/?$_f['\" ]" \
+         | grep -v grep \
+         | head -1)
+    if [ -z "$_c" ]; then
+      _c=$(ps -A -o PID,ARGS 2>/dev/null \
+           | grep "while :" \
+           | grep -F "/$_f'" \
+           | grep -v grep \
+           | head -1)
+    fi
     if [ -n "$_c" ]; then
       _pid=$(echo "$_c" | awk '{print $1}')
     fi

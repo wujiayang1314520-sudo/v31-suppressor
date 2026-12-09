@@ -79,11 +79,17 @@ done
 _apk=$(echo "$_apk" | sed 's/,$//')
 
 # ---------- 待机桶 ----------
-# 只查真在跑的应用，不遍历全表（那要几百次远程命令）
+# 只查真在跑的应用，不遍历全表（那要几百次远程命令）。
+#
+# 上限 60：原来卡 25，导致第 26 个开外的应用进不了 BUCKETS，
+# press 只认 BUCKETS 里的 30-44 段，于是那些应用内存爆了也永远压不到 ——
+# 候选集被这一头卡死。60 足够覆盖常见后台规模，
+# 100 上限留给显式扩展：APPS_BUCKET_MAX。
 _bk=""
 _bn=0
+_BKMAX=${APPS_BUCKET_MAX:-60}
 for _pn in $(echo "$_apk" | tr ',' ' '); do
-  [ "$_bn" -ge 25 ] && break
+  [ "$_bn" -ge "$_BKMAX" ] && break
   _b=$(cmd activity get-standby-bucket "$_pn" 2>/dev/null | head -1 | tr -d ' \r')
   is_num "$_b" || continue
   _bk="$_bk$_pn:$_b,"
