@@ -59,13 +59,14 @@ _extract() {
 
 # ---- 5. 权限自检：Root → adb → 报错 ----
 _check_perm() {
-  # 已经在 adb shell 里（uid=2000 或 2000 = shell）就是有通道了
+  # uid 对照：0=root 2000=shell 1000=system 2001=radio
+  # 只有 0 和 2000 算「有权限」，1000/2001 是系统组件身份，不是 shell。
   _uid=$(id -u 2>/dev/null)
   if [ "$_uid" = "0" ]; then
     echo "权限：Root（最稳，不会掉）"
     return 0
   fi
-  if [ "$_uid" = "2000" ] || [ "$_uid" = "2001" ]; then
+  if [ "$_uid" = "2000" ]; then
     echo "权限：adb shell（已就位，掉线重连即可）"
     return 0
   fi
@@ -941,11 +942,15 @@ elif [ -s "$_mg" ]; then
   case "$TIER" in ''|*[!0-9]*) TIER=0 ;; esac
 fi
 
+# 候选集总数，供 3 档的「不限」用
+_total=$(echo "$_apk" | tr ',' '\n' | grep -c . 2>/dev/null)
+is_num "$_total" || _total=0
+
 case "$TIER" in
   0) _limit=0 ;;
   1) _limit=2 ;;
   2) _limit=5 ;;
-  3) _limit=99 ;;
+  3) _limit=$_total ;;   # 「不限」= 候选集总数
   *) _limit=0 ;;
 esac
 
