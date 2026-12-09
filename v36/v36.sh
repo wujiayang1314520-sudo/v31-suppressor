@@ -510,6 +510,38 @@ _sleeping=$(echo "$_sleeping" | sed 's/,$//')
   echo "COUNT=$_sn"
   echo "SLEEPING=$_sleeping"
 } | write_state "$WORK/sleep.txt"
+
+# ---------- 沉睡待压名单 ----------
+# 上面那份只认"进程在跑"的应用。
+# 可 30-44 档的应用恰恰是已经休眠、进程被系统收回的那批 ——
+# 它们不在 ps 里，于是永远进不了 APPS，press 也就永远看不见。
+# v35 压过之后它们回落不到 5/10，就一直卡在 40，却谁都不知道。
+#
+# 这里单独扫一遍"装了包但没进程"的应用，挑出 30-44 档的，
+# 写进沉睡待压名单，press 会把它和 APPS 合起来用。
+#
+# 上限 DEAD_MAX（默认 80），避免一次全机查询太慢。
+_dead=""
+_dn=0
+_DEADMAX=${APPS_DEAD_MAX:-80}
+_sn_idx=0
+for _pn in $(echo "$_sleeping" | tr ',' ' '); do
+  [ "$_dn" -ge "$_DEADMAX" ] && break
+  _b=$(cmd activity get-standby-bucket "$_pn" 2>/dev/null | head -1 | tr -d ' \r')
+  is_num "$_b" || continue
+  if [ "$_b" -ge 30 ] 2>/dev/null && [ "$_b" -le 44 ] 2>/dev/null; then
+    _dead="$_dead$_pn:$_b,"
+    _dn=$((_dn + 1))
+  fi
+done
+_dead=$(echo "$_dead" | sed 's/,$//')
+
+{
+  echo "OK=1"
+  echo "STAMP=$_now"
+  echo "COUNT=$_dn"
+  echo "DEAD=$_dead"
+} | write_state "$WORK/sleep_press.txt"
 #【结束】
 
 #【文件】modules/tempscript.sh
@@ -652,9 +684,11 @@ _now=$(date +%s 2>/dev/null)
 # 读上次的状态（连续次数、上次动手时间）
 HITS=0
 LAST=0
+PREV_TIER=0
 if [ -s "$STATE_F" ]; then
   HITS=$(read_state "$STATE_F" HITS); is_num "$HITS" || HITS=0
   LAST=$(read_state "$STATE_F" LAST); is_num "$LAST" || LAST=0
+  PREV_TIER=$(read_state "$STATE_F" TIER); is_num "$PREV_TIER" || PREV_TIER=0
 fi
 
 _mf=$WORK/mem.txt
@@ -710,14 +744,15 @@ if [ "$_t" -eq 0 ]; then
 else
   HITS=$((HITS + 1))
 
-  # 只有"真动过手"才看冷却。
-  # LAST=0 表示从来没执行过 —— 这时候不该显示冷却，
-  # 之前写成"LAST>0 才判断"，但 LAST 初值是 0，
-  # 另一路又被启动时间污染过，结果一上来就显示冷却中。
-  if [ "$LAST" -gt 0 ] 2>/dev/null; then
+  # 冷却只用来挡「同一档位连续反复动手」，不能挡第一次提档。
+  # 老版本一提档就把 LAST 写成当前时间，紧接着自己判冷却是 0 秒，
+  # 结果 120 秒里一直报「冷却中」、档位归 0，press 永远等不到活。
+  # 现在改成：只有「同上一次同一个档位」才受冷却约束；
+  # 档位一旦变化（0→1、1→2、2→3），说明压力真的上去了，立刻放行。
+  if [ "$LAST" -gt 0 ] 2>/dev/null && [ "$PREV_TIER" = "$_t" ] 2>/dev/null; then
     _since=$((_now - LAST))
     if [ "$_since" -lt "$COOLDOWN" ] 2>/dev/null; then
-      WHY="冷却中 ${_since}/${COOLDOWN}s"
+      WHY="同档冷却中 ${_since}/${COOLDOWN}s"
       save_state
       {
         echo "OK=1"; echo "STAMP=$_now"; echo "TIER=0"
@@ -875,6 +910,22 @@ data_stale "$_apps_f" 60 && { echo "ERR=stale" >&2; exit 4; }
 
 _apk=$(read_state "$_apps_f" APPS)
 _bk=$(read_state "$_apps_f" BUCKETS)
+
+# 沉睡待压名单：进程已经没了、但待机桶还停在 30-44 的应用。
+# 这批才是真正该压的对象 —— 在跑的 30-44 很少，休眠的才多。
+# 合并进候选集和桶表，后面循环一视同仁。
+_dead_f=$WORK/sleep_press.txt
+_dead_n=0
+if [ -s "$_dead_f" ] && ! data_stale "$_dead_f" 66; then
+  _dead=$(read_state "$_dead_f" DEAD)
+  _dead_n=$(read_state "$_dead_f" COUNT); is_num "$_dead_n" || _dead_n=0
+  if [ -n "$_dead" ]; then
+    _apk="$_apk,$(echo "$_dead" | tr ',' '\n' | cut -d: -f1 | tr '\n' ',' | sed 's/,$//')"
+    _apk=$(echo "$_apk" | sed 's/^,//; s/,,*/,/g; s/,$//')
+    _bk="$_bk,$_dead"
+    _bk=$(echo "$_bk" | sed 's/^,//; s/,$//')
+  fi
+fi
 _focus=$(read_state "$_audio_f" FOCUS)
 _playing=$(read_state "$_audio_f" PLAYING)
 
@@ -961,6 +1012,7 @@ if [ "$_limit" -eq 0 ]; then
     echo "DONE=0"
     echo "GAME=0"
     echo "TIER=0"
+    echo "DEAD=$_dead_n"
     echo "TARGETS="
   } | write_state "$WORK/press.txt"
   exit 0
@@ -1003,6 +1055,7 @@ done
   echo "DONE=$_done"
   echo "GAME=0"
   echo "TIER=$TIER"
+  echo "DEAD=$_dead_n"
   echo "TARGETS=$_log"
 } | write_state "$WORK/press.txt"
 #【结束】
