@@ -1845,8 +1845,23 @@ mark_pressed() {
 }
 
 # ------------------------------------------------------------
-# 一级：压制（不杀）
+# 压制：压到 45 档，永久待机，不杀
 # ------------------------------------------------------------
+# 这一版把"观察后升级成杀"整个去掉了。
+#
+# 老逻辑是：压完之后数进程，进程数 > 0 就算"没安静"，累计 3 轮就 force-stop。
+# 问题是快手、酷狗这种应用本来就有 3-6 个进程，压到 45 档并不会让进程消失 ——
+# 桶限制的是它们的行为，不是进程本身。于是这个判断等于
+# "只要它还活着就必杀"，压制变成了绕个圈子的杀。
+#
+# 现在的规矩只有一条：
+#   压到 45 档就完事，进程一个不杀，永久待机。
+#
+# 什么时候才杀？内存紧张的时候，由 memguard 按点击频率挑人，
+# 写进 VICTIMS，press 照着名单执行。平时不碰。
+#
+# 唯一会重新压的情况：桶被系统拉回来了（比如回到 20/30），
+# 说明系统的省电策略把它放出来了，再压一次，仅此而已。
 do_press() {
   _p=$1
   is_pkg "$_p" || return 1
@@ -1860,35 +1875,10 @@ do_press() {
   cmd activity set-standby-bucket --user 0 "$_p" restricted >/dev/null 2>&1
   _b=$(cmd activity get-standby-bucket "$_p" 2>/dev/null | head -1 | tr -d ' \r')
 
-  # 观察：进程还在，或者桶没压住，都算"没安静"
   _n=$(proc_count "$_p")
   is_num "$_n" || _n=0
 
-  _r=$(watch_rounds "$_p")
-  is_num "$_r" || _r=0
-  _r=$((_r + 1))
-
-  _buck_ok=0
-  is_num "$_b" && [ "$_b" -ge 45 ] 2>/dev/null && _buck_ok=1
-
-  if [ "$_n" -gt 0 ] || [ "$_buck_ok" -eq 0 ]; then
-    watch_set "$_p" "$_r" "$_now"
-  else
-    watch_del "$_p"
-    _r=0
-  fi
-
-  # 二级：观察够轮数还不安静，升级成杀
-  if [ "$_r" -ge "$OBSERVE_ROUNDS" ]; then
-    am force-stop "$_p" >/dev/null 2>&1
-    sleep 1
-    cmd activity set-standby-bucket --user 0 "$_p" restricted >/dev/null 2>&1
-    _b2=$(cmd activity get-standby-bucket "$_p" 2>/dev/null | head -1 | tr -d ' \r')
-    watch_del "$_p"
-    echo "$(date '+%H:%M:%S') 杀  $_p  观察${_r}轮仍活跃  桶→${_b2}" >> "$WORK/press.log"
-  else
-    echo "$(date '+%H:%M:%S') 压  $_p  桶→${_b}  进程${_n}  观察${_r}/${OBSERVE_ROUNDS}" >> "$WORK/press.log"
-  fi
+  echo "$(date '+%H:%M:%S') 压  $_p  桶→${_b}  进程${_n}" >> "$WORK/press.log"
 
   mark_pressed "$_p"
   return 0
@@ -1940,9 +1930,9 @@ sweep() {
     _ago=$((_now - _rt))
     [ "$_ago" -lt "$IDLE_KILL" ] && continue
 
-    # 先压桶观察，不直接杀
+    # 只压桶，不杀。真要杀由 memguard 在内存紧张时决定。
     do_press "$_rp"
-    KILL=$((KILL + 1))
+    RECLAIM=$((RECLAIM + 1))
     echo "$(date '+%H:%M:%S') 收  $_rp  静音${_ago}秒" >> "$WORK/press.log"
 
     grep -v "^$_rp " "$WORK/released" > "$WORK/released.t" 2>/dev/null
@@ -2038,7 +2028,7 @@ set_limit() {
 run() {
   DONE=0
   REL=0
-  KILL=0
+  RECLAIM=0
   LOG=""
 
   sweep
@@ -2094,6 +2084,7 @@ run() {
     #   30 及以下  分两种：
     #              · 压过、桶停在 30   → 达标，跳过，别空转
     #              · 压过但桶被系统拉回 1-29 → 说明被放回来了，重新压
+    # 先看缓存里的桶值，粗筛一遍省命令
     _b=$(get_bucket "$BK" "$_p")
     is_num "$_b" || continue
     [ "$_b" -ge 45 ] 2>/dev/null && continue
@@ -2102,6 +2093,11 @@ run() {
       grep -q "^$_p " "$WORK/pressed" 2>/dev/null && continue
       [ "$_b" -eq 30 ] 2>/dev/null && continue
     fi
+
+    # 动手前实时再查一次。缓存可能是几秒前的，这中间系统完全可能
+    # 已经把桶推到 45 了 —— 那就白压一次，日志里出现重复的"压"。
+    _b2=$(cmd activity get-standby-bucket "$_p" 2>/dev/null | head -1 | tr -d ' \r')
+    is_num "$_b2" && [ "$_b2" -ge 45 ] 2>/dev/null && continue
 
     do_press "$_p"
     DONE=$((DONE + 1))
@@ -2121,7 +2117,7 @@ save() {
     echo "STAMP=$_now"
     echo "DONE=$DONE"
     echo "REL=$REL"
-    echo "KILL=$KILL"
+    echo "RECLAIM=$RECLAIM"
     echo "TIER=$TIER"
     echo "DEAD=$DEAD_N"
     echo "REASON=${REASON:-}"
@@ -2132,7 +2128,7 @@ save() {
 # ------------------------------------------------------------
 # 主流程
 # ------------------------------------------------------------
-DONE=0; REL=0; KILL=0; LOG=""; TIER=0; DEAD_N=0; REASON=""; LIMIT=0; TOTAL=0
+DONE=0; REL=0; RECLAIM=0; LOG=""; TIER=0; DEAD_N=0; REASON=""; LIMIT=0; TOTAL=0
 VICTIMS=""; APPS=""; BK=""; FOCUS=""; PLAYING=""; FG=""; VISIBLE=""
 
 take
