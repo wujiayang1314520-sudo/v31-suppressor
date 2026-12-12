@@ -1820,6 +1820,28 @@ $1"*) return 0 ;; esac
   return 1
 }
 
+# 系统应用和厂商应用一律不压。
+#
+# 老版本只有 memguard 有这个判断，press 没有 ——
+# 结果 com.vivo.smartunlock 这种系统应用照样被压到 45 档、
+# appops 被设成 ignore，然后它就连不上蓝牙设备了。
+# 表现就是 iQOO 散热器连上 5 秒就断，游戏空间一直提示「退出」。
+#
+# vivo 的 smartunlock 管的是蓝牙配件连接，压它等于掐断散热器、
+# 手环、车机这些外设的通信。这类应用不属于「后台偷跑」，是正经服务。
+is_system() {
+  case "$1" in
+    com.android.*|android|android.*) return 0 ;;
+    com.vivo.*|com.bbk.*|com.iqoo.*|com.mediatek.*) return 0 ;;
+    com.google.android.*) return 0 ;;
+    com.oplus.*|com.coloros.*|com.oppo.*) return 0 ;;
+    com.miui.*|com.xiaomi.*) return 0 ;;
+    com.huawei.*|com.hihonor.*) return 0 ;;
+    com.samsung.*|com.sec.*) return 0 ;;
+  esac
+  return 1
+}
+
 in_list() {
   case ",$1," in *",$2,"*) return 0 ;; esac
   return 1
@@ -2094,6 +2116,7 @@ run() {
     for _p in $(printf '%s\n' "$VICTIMS" | tr ',' ' '); do
       [ -z "$_p" ] && continue
       in_never "$_p" && continue
+      is_system "$_p" && continue
       [ "$_p" = "$FG" ] && continue
       in_list "$VISIBLE" "$_p" && continue
       if in_list "$FOCUS" "$_p" || in_list "$PLAYING" "$_p"; then
@@ -2119,6 +2142,7 @@ run() {
 
     # 保护名单
     in_never "$_p" && continue
+    is_system "$_p" && continue
 
     # 在用：前台、可见
     [ "$_p" = "$FG" ] && continue
