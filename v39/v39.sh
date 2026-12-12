@@ -1885,6 +1885,35 @@ do_press() {
 }
 
 # ------------------------------------------------------------
+# 杀：内存紧张时才用，真刀真枪释放内存
+# ------------------------------------------------------------
+# 和 do_press 的区别：
+#   do_press  压桶 45，进程留着，不释放内存
+#   do_kill   force-stop，进程没了，内存释放
+#
+# 平时只用 do_press。只有 memguard 在内存吃紧时点了名，
+# 才轮到 do_kill —— 那是真的扛不住了，得腾地方。
+do_kill() {
+  _p=$1
+  is_pkg "$_p" || return 1
+
+  _n=$(proc_count "$_p")
+  is_num "$_n" || _n=0
+
+  am force-stop "$_p" >/dev/null 2>&1
+  sleep 1
+
+  # 顺手把桶也压死，免得它立刻又起来
+  cmd activity set-standby-bucket --user 0 "$_p" restricted >/dev/null 2>&1
+  _b=$(cmd activity get-standby-bucket "$_p" 2>/dev/null | head -1 | tr -d ' \r')
+
+  echo "$(date '+%H:%M:%S') 杀  $_p  内存紧张  进程${_n}→0  桶→${_b}" >> "$WORK/press.log"
+
+  mark_pressed "$_p"
+  return 0
+}
+
+# ------------------------------------------------------------
 # 放行：恢复后台 + 调到 active(10)，记时间戳
 # ------------------------------------------------------------
 do_release() {
@@ -2050,9 +2079,10 @@ run() {
       fi
       _f=$(awk -v p="$_p" '$1==p {print $2; exit}' "$WORK/freq.txt" 2>/dev/null)
       is_num "$_f" || _f=0
-      do_press "$_p"
+      # 内存吃紧点名的，走真杀，不是压桶
+      do_kill "$_p"
       DONE=$((DONE + 1))
-      LOG="$LOG$_p(频${_f}) "
+      LOG="$LOG$_p(杀·频${_f}) "
       [ "$DONE" -ge "$LIMIT" ] && break
     done
     return 0
